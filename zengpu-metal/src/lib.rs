@@ -578,6 +578,75 @@ mod tests {
 
     /// `round_even`, `fast_exp`, the integer forms of `abs`/`min`/`max`/`clamp`, i32 arithmetic
     /// with u32 literals, and integer shuffles match the host.
+    /// Shift counts mask to the width, as on Vulkan, CUDA and HIP: MSL leaves a too wide count
+    /// undefined.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn shift_counts_mask_to_the_width() {
+        use zengpu_hal::{Bindings, BufferUsage, ComputePipelineDesc, MemoryUsage};
+        use zengpu_shader::{ZslShader, zsl};
+
+        const SHIFTS: ZslShader = zsl!(
+            @workgroup_size(1)
+            kernel shifts(src: device buffer<u32>, out: device mut buffer<u32>, id: global_id) {
+                let x = src[0]
+                let n = src[1]
+                out[0] = x << 33
+                out[1] = x >> 33
+                out[2] = x << n
+                out[3] = x >> n
+            }
+        );
+        let Some(dev) = open_metal() else { return };
+        let mk = |bytes: &[u8]| {
+            let h = dev
+                .create_buffer(BufferDesc {
+                    size: bytes.len() as u64,
+                    usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+                    memory: MemoryUsage::Upload,
+                })
+                .unwrap();
+            dev.write_buffer(h, 0, bytes).unwrap();
+            h
+        };
+        let src = mk(&[8u32, 35]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>());
+        let out = mk(&[0u8; 16]);
+        let sh = dev
+            .create_shader(ShaderDesc::msl(SHIFTS.msl.unwrap()))
+            .unwrap();
+        let p = dev
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader: sh,
+                entry: "zsl_main",
+                block: [1, 1, 1],
+            })
+            .unwrap();
+        dev.dispatch(
+            p,
+            Bindings {
+                buffers: &[src.index(), out.index()],
+                textures: &[],
+                images: &[],
+                scalars: &[],
+            },
+            [1, 1, 1],
+        )
+        .unwrap();
+        let got: Vec<u32> = dev
+            .read_buffer(out, 0, 16)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // 33 & 31 = 1, 35 & 31 = 3
+        assert_eq!(got, [16, 4, 64, 1]);
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn integer_and_rounding_builtins_match_the_host() {
