@@ -10,9 +10,9 @@ pub(crate) struct Layout {
     pub image_bytes: u64,
     pub span_bytes: u64,
     pub texel_bytes: u32,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub packed: u32,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub rows: u32,
 }
 
@@ -89,9 +89,9 @@ pub(crate) fn texture_layout(
         image_bytes,
         span_bytes,
         texel_bytes,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         packed,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         rows,
     })
 }
