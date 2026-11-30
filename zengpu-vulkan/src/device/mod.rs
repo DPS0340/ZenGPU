@@ -2217,6 +2217,10 @@ mod tests {
         let Some(dev) = try_device() else {
             return;
         };
+        if !dev.capabilities().features.contains(Features::ATOMIC_U64) {
+            // buffer<u64> needs shaderInt64: MoltenVK on M1 has none
+            return;
+        }
         let shader = dev.create_shader(SHIFTS.spirv_desc().unwrap()).unwrap();
         let pipeline = dev
             .create_compute_pipeline(ComputePipelineDesc {
