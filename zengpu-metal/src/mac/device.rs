@@ -355,6 +355,7 @@ fn compile_options(math: MathMode) -> metal::CompileOptions {
 
 impl MetalDevice {
     #[cfg(test)]
+    #[cfg(target_os = "macos")]
     pub(crate) fn force_tier1(&self) {
         *self.inner.table.lock().expect("table") =
             TextureTable::with_tier(&self.inner.device, true).expect("tier 1 table");
