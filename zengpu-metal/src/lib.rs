@@ -427,11 +427,12 @@ mod tests {
         .unwrap();
         let counted = dev.read_buffer(readback, 0, 4).unwrap();
         assert_eq!(u32::from_le_bytes(counted.try_into().unwrap()), 3 * 64);
+        let bound = [counter.index()];
         for (from, offset) in [(args, 8), (args, 2), (counter, 0)] {
             let op = ComputeOp::DispatchIndirect(IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
-                    buffers: &[counter.index()],
+                    buffers: &bound,
                     ..Default::default()
                 },
                 args: from,

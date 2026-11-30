@@ -2239,10 +2239,11 @@ mod tests {
         };
         let (src, out, wide) = (buffer(4), buffer(8), buffer(16));
         dev.write_buffer(src, 0, &8u32.to_le_bytes()).unwrap();
+        let bound = [src.index(), out.index(), wide.index()];
         let ops = [ComputeOp::Dispatch(DispatchOp {
             pipeline,
             bindings: Bindings {
-                buffers: &[src.index(), out.index(), wide.index()],
+                buffers: &bound,
                 ..Default::default()
             },
             grid: [1, 1, 1],
@@ -6333,11 +6334,12 @@ mod tests {
         let counted = dev.read_buffer(readback, 0, 4).unwrap();
         assert_eq!(u32::from_ne_bytes(counted.try_into().unwrap()), 3 * 64);
         // arguments past the end, unaligned, or in a buffer without INDIRECT are refused
+        let bound = [counter.index()];
         for (from, offset) in [(args, 8), (args, 2), (counter, 0)] {
             let op = ComputeOp::DispatchIndirect(zengpu_hal::IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
-                    buffers: &[counter.index()],
+                    buffers: &bound,
                     ..Default::default()
                 },
                 args: from,
@@ -6686,13 +6688,14 @@ mod tests {
             })
             .unwrap();
 
+        let (bound, scalars) = ([out.index()], [Scalar::U32(7), Scalar::U32(n)]);
         let fill = ComputeOp::Dispatch(DispatchOp {
             pipeline,
             bindings: Bindings {
-                buffers: &[out.index()],
+                buffers: &bound,
                 textures: &[],
                 images: &[],
-                scalars: &[Scalar::U32(7), Scalar::U32(n)],
+                scalars: &scalars,
             },
             grid: [1, 1, 1],
         });
