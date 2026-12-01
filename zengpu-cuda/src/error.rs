@@ -1,34 +1,42 @@
-use cuda_oxide::error::ErrorCode;
+use std::ffi::{CStr, c_char};
+use std::ptr;
+
 use zengpu_hal::{GpuError, MemoryUsage, Result as HalResult};
 
-pub(crate) fn cu(code: u32) -> HalResult<()> {
-    if code == 0 {
-        Ok(())
-    } else {
-        let ec = ErrorCode::try_from(code).unwrap_or(ErrorCode::Unknown);
-        from_cuda(Err::<(), _>(ec))
-    }
-}
+use crate::sys::{self, CUresult};
 
-#[allow(dead_code)]
-pub(crate) fn from_cuda<T>(r: Result<T, ErrorCode>) -> HalResult<T> {
-    r.map_err(|code| match code {
-        ErrorCode::OutOfMemory => GpuError::OutOfMemory(MemoryUsage::GpuOnly),
-        ErrorCode::ContextIsDestroyed | ErrorCode::Deinitialized => GpuError::DeviceLost,
-        ErrorCode::NoDevice => GpuError::Backend("cuda: no device found".into()),
-        ErrorCode::InvalidDevice => GpuError::Backend("cuda: invalid device ordinal".into()),
-        ErrorCode::LaunchFailed
-        | ErrorCode::LaunchOutOfResources
-        | ErrorCode::LaunchTimeout
-        | ErrorCode::CooperativeLaunchTooLarge => {
-            GpuError::Dispatch(format!("cuda: kernel launch error ({code:?})"))
+pub(crate) fn cu(code: CUresult) -> HalResult<()> {
+    let name = || {
+        let mut name: *const c_char = ptr::null();
+        // SAFETY: on success the driver hands back a static NUL-terminated string.
+        if unsafe { sys::cuGetErrorName(code, &mut name) } == sys::CUDA_SUCCESS && !name.is_null() {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            format!("error {code}")
         }
-        ErrorCode::InvalidPtx
-        | ErrorCode::NoBinaryForGpu
-        | ErrorCode::UnsupportedPtxVersion
-        | ErrorCode::InvalidSource => {
-            GpuError::ShaderCompile(format!("cuda: PTX/module error ({code:?})"))
+    };
+    Err(match code {
+        sys::CUDA_SUCCESS => return Ok(()),
+        sys::CUDA_ERROR_OUT_OF_MEMORY => GpuError::OutOfMemory(MemoryUsage::GpuOnly),
+        sys::CUDA_ERROR_CONTEXT_IS_DESTROYED | sys::CUDA_ERROR_DEINITIALIZED => {
+            GpuError::DeviceLost
         }
-        other => GpuError::Backend(format!("cuda: {other:?}")),
+        sys::CUDA_ERROR_NO_DEVICE => GpuError::Backend("cuda: no device found".into()),
+        sys::CUDA_ERROR_INVALID_DEVICE => GpuError::Backend("cuda: invalid device ordinal".into()),
+        sys::CUDA_ERROR_LAUNCH_FAILED
+        | sys::CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES
+        | sys::CUDA_ERROR_LAUNCH_TIMEOUT
+        | sys::CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE => {
+            GpuError::Dispatch(format!("cuda: kernel launch error ({})", name()))
+        }
+        sys::CUDA_ERROR_INVALID_PTX
+        | sys::CUDA_ERROR_NO_BINARY_FOR_GPU
+        | sys::CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+        | sys::CUDA_ERROR_INVALID_SOURCE => {
+            GpuError::ShaderCompile(format!("cuda: PTX/module error ({})", name()))
+        }
+        _ => GpuError::Backend(format!("cuda: {}", name())),
     })
 }

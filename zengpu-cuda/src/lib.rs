@@ -1,14 +1,15 @@
-//! CUDA backend: compute HAL only, no graphics. Uses cuda-oxide for the Driver API. Without CUDA
-//! the adapter list is empty, not a build or link error (the stub library returns
-//! `ErrorCode::StubLibrary` from `cuInit`).
+//! CUDA backend: compute HAL only, no graphics, on the Driver API. Without CUDA the adapter list
+//! is empty, not a build or link error (the stub library returns `CUDA_ERROR_STUB_LIBRARY` from
+//! `cuInit`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod error;
+mod sys;
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::{CString, OsStr, c_char, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::{take, zeroed};
@@ -19,7 +20,6 @@ use std::thread::{self, yield_now};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, process, ptr, slice};
 
-use cuda_oxide::{Cuda, context::Context, device::Device, sys};
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferHandle,
     BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
@@ -30,7 +30,7 @@ use zengpu_hal::{
     UsageError, marker,
 };
 
-use error::{cu, from_cuda};
+use error::cu;
 
 type NvrtcProgram = *mut c_void;
 
@@ -399,12 +399,44 @@ fn check_buffer_range(offset: u64, bytes: u64, capacity: u64) -> Result<()> {
 }
 
 /// Convert a byte count to the driver's `size_t`, failing instead of truncating.
-fn driver_len(n: impl TryInto<sys::size_t>) -> Result<sys::size_t> {
+fn driver_len(n: impl TryInto<usize>) -> Result<usize> {
     n.try_into().map_err(|_| {
         GpuError::InvalidUsage(UsageError::BindingMismatch(
             "cuda: byte count exceeds driver range".into(),
         ))
     })
+}
+
+/// Every device the driver lists, in ordinal order.
+fn devices() -> Result<Vec<sys::CUdevice>> {
+    let mut count = 0;
+    // SAFETY: writes one int.
+    cu(unsafe { sys::cuDeviceGetCount(&mut count) })?;
+    (0..count)
+        .map(|ordinal| {
+            let mut dev = 0;
+            // SAFETY: writes one device for an ordinal below the count.
+            cu(unsafe { sys::cuDeviceGet(&mut dev, ordinal) })?;
+            Ok(dev)
+        })
+        .collect()
+}
+
+fn device_name(dev: sys::CUdevice) -> Result<String> {
+    let mut name = [0 as c_char; 256];
+    // SAFETY: the driver writes at most `len` bytes, NUL included.
+    cu(unsafe { sys::cuDeviceGetName(name.as_mut_ptr(), name.len() as i32, dev) })?;
+    // SAFETY: a successful call leaves a NUL-terminated string in `name`.
+    Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn device_attribute(dev: sys::CUdevice, attrib: u32) -> Result<u32> {
+    let mut value = 0;
+    // SAFETY: writes one int for a valid attribute of `dev`.
+    cu(unsafe { sys::cuDeviceGetAttribute(&mut value, attrib, dev) })?;
+    Ok(u32::try_from(value).unwrap_or(0))
 }
 
 /// CUDA entry point. Calls `cuInit` at construction. Without CUDA (stub library or no driver),
@@ -415,7 +447,8 @@ pub struct CudaInstance {
 
 impl CudaInstance {
     pub fn new() -> Self {
-        let initialized = match Cuda::init() {
+        // SAFETY: no pointers; safe to call more than once.
+        let initialized = match cu(unsafe { sys::cuInit(0) }) {
             Ok(()) => true,
             Err(e) => {
                 log::debug!("cuda: init failed ({e:?}); no CUDA adapters available");
@@ -437,11 +470,11 @@ impl GpuInstance for CudaInstance {
         if !self.initialized {
             return Vec::new();
         }
-        match Cuda::list_devices() {
+        match devices() {
             Ok(devices) => devices
                 .into_iter()
                 .map(|dev| {
-                    let name = dev.name().unwrap_or_else(|_| "Unknown CUDA Device".into());
+                    let name = device_name(dev).unwrap_or_else(|_| "Unknown CUDA Device".into());
                     let info = AdapterInfo {
                         name,
                         vendor: 0x10de,
@@ -466,13 +499,9 @@ impl GpuInstance for CudaInstance {
 }
 
 pub struct CudaAdapter {
-    dev: Device,
+    dev: sys::CUdevice,
     info: AdapterInfo,
 }
-
-// SAFETY: `Device` wraps a CUdevice (c_int ordinal), safe across threads.
-unsafe impl Send for CudaAdapter {}
-unsafe impl Sync for CudaAdapter {}
 
 impl GpuAdapter for CudaAdapter {
     fn info(&self) -> &AdapterInfo {
@@ -484,31 +513,36 @@ impl GpuAdapter for CudaAdapter {
     }
 
     fn open(&self, _req: DeviceRequest) -> Result<Box<dyn GpuDevice>> {
-        let sm = from_cuda(self.dev.compute_capability())?;
-        let mut ctx = from_cuda(Context::new(&self.dev))?;
-        let (streams, raw_ctx) = {
-            let _handle = from_cuda(ctx.enter())?;
-            // SAFETY: the context was just entered on this thread, so the query returns it.
-            let mut raw: sys::CUcontext = ptr::null_mut();
-            cu(unsafe { sys::cuCtxGetCurrent(&mut raw) })?;
-            let mut streams = [ptr::null_mut(); 3];
-            for stream in &mut streams {
-                cu(unsafe {
-                    sys::cuStreamCreate(stream, sys::CUstream_flags_enum_CU_STREAM_NON_BLOCKING)
-                })?;
-            }
-            (streams, raw)
-        };
+        let sm = (
+            device_attribute(self.dev, sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+            device_attribute(self.dev, sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+        );
+        let mut raw_ctx: sys::CUcontext = ptr::null_mut();
+        // SAFETY: writes one context, which the driver also makes current on this thread.
+        cu(unsafe {
+            sys::cuCtxCreate_v2(&mut raw_ctx, sys::CU_CTX_SCHED_BLOCKING_SYNC, self.dev)
+        })?;
+        let mut streams = [ptr::null_mut(); 3];
+        let created = streams.iter_mut().try_for_each(|stream| {
+            // SAFETY: the new context is current; writes one stream.
+            cu(unsafe { sys::cuStreamCreate(stream, sys::CU_STREAM_NON_BLOCKING) })
+        });
+        // SAFETY: leaves no context current on this thread, as before `open`.
+        unsafe { sys::cuCtxSetCurrent(ptr::null_mut()) };
+        if let Err(error) = created {
+            // SAFETY: the context is ours and unused; destroying it frees its streams too.
+            unsafe { sys::cuCtxDestroy_v2(raw_ctx) };
+            return Err(error);
+        }
         let [stream, upload_stream, download_stream] = streams;
         Ok(Box::new(CudaDevice {
             shared: Arc::new(CudaShared {
-                _ctx: ctx,
                 raw_ctx,
                 ctx_lock: Mutex::new(()),
                 stream,
                 upload_stream,
                 download_stream,
-                sm: (sm.major, sm.minor),
+                sm,
                 events: Arc::new(EventPool(Mutex::new(Vec::new()))),
                 staging: Mutex::new(None),
                 pinned: Arc::new(PinnedPool(Mutex::new(Vec::new()))),
@@ -621,7 +655,7 @@ impl Staging {
             })?;
         }
         for ev in &mut st.events {
-            cu(unsafe { sys::cuEventCreate(ev, sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING) })?;
+            cu(unsafe { sys::cuEventCreate(ev, sys::CU_EVENT_DISABLE_TIMING) })?;
         }
         Ok(st)
     }
@@ -672,7 +706,7 @@ fn wait_event(ev: sys::CUevent) -> Result<()> {
         if code == 0 {
             return Ok(());
         }
-        if code != sys::cudaError_enum_CUDA_ERROR_NOT_READY {
+        if code != sys::CUDA_ERROR_NOT_READY {
             return cu(code);
         }
         yield_now();
@@ -885,7 +919,7 @@ enum Launch {
     Copy {
         dst: u64,
         src: u64,
-        len: sys::size_t,
+        len: usize,
         /// Base pointers of whole buffers, so a sub-range maps back to its buffer.
         dst_buf: u64,
         src_buf: u64,
@@ -1223,12 +1257,12 @@ fn kernel_node_params(
     }
 }
 
-fn copy_node_params(dst: u64, src: u64, len: sys::size_t) -> sys::CUDA_MEMCPY3D {
+fn copy_node_params(dst: u64, src: u64, len: usize) -> sys::CUDA_MEMCPY3D {
     // SAFETY: CUDA_MEMCPY3D is plain old data, and all-zero is a valid value for it.
     let mut copy: sys::CUDA_MEMCPY3D = unsafe { zeroed() };
-    copy.srcMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+    copy.srcMemoryType = sys::CU_MEMORYTYPE_DEVICE;
     copy.srcDevice = src;
-    copy.dstMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+    copy.dstMemoryType = sys::CU_MEMORYTYPE_DEVICE;
     copy.dstDevice = dst;
     copy.WidthInBytes = len;
     copy.Height = 1;
@@ -1257,12 +1291,11 @@ fn resolve_all<T>(
 ///
 /// # Thread safety
 ///
-/// `Context` from cuda-oxide is `!Send`. `ctx_lock` is held for every operation that touches it,
-/// and the context is current only on the lock holder's thread.
+/// `ctx_lock` is held for every operation that touches the context, and the context is current
+/// only on the lock holder's thread.
 struct CudaShared {
-    /// Owns the context. Dropped after the `Drop` impl of `CudaShared` runs.
-    _ctx: Context,
-    /// Raw handle of `_ctx`, made current via `with_current` before driver calls.
+    /// Owned context, made current via `with_current` before driver calls. Destroyed last in
+    /// `Drop`.
     raw_ctx: sys::CUcontext,
     ctx_lock: Mutex<()>,
     /// Persistent compute stream, created in `open()` and reused, so kernels skip
@@ -1325,9 +1358,7 @@ impl CudaShared {
             return Ok(ev);
         }
         let mut ev: sys::CUevent = ptr::null_mut();
-        cu(unsafe {
-            sys::cuEventCreate(&mut ev, sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING)
-        })?;
+        cu(unsafe { sys::cuEventCreate(&mut ev, sys::CU_EVENT_DISABLE_TIMING) })?;
         Ok(ev)
     }
 
@@ -1773,6 +1804,8 @@ impl Drop for CudaShared {
             unsafe { sys::cuStreamDestroy_v2(self.upload_stream) };
             unsafe { sys::cuStreamDestroy_v2(self.download_stream) };
         }
+        // SAFETY: nothing uses the context after this; it was current only on this thread.
+        unsafe { sys::cuCtxDestroy_v2(self.raw_ctx) };
     }
 }
 
@@ -1829,7 +1862,7 @@ impl CudaSubmission {
             *event = None;
             self.release_in_flight();
             Ok(SubmissionStatus::Complete)
-        } else if code == sys::cudaError_enum_CUDA_ERROR_NOT_READY {
+        } else if code == sys::CUDA_ERROR_NOT_READY {
             Ok(SubmissionStatus::Pending)
         } else {
             cu(code)?;
@@ -2095,7 +2128,7 @@ impl CudaDevice {
         if copy.len == 0 {
             return Ok(None);
         }
-        let len = sys::size_t::try_from(copy.len).map_err(|_| {
+        let len = usize::try_from(copy.len).map_err(|_| {
             GpuError::InvalidUsage(UsageError::BindingMismatch(
                 "cuda: copy exceeds driver byte-count range".into(),
             ))
@@ -2322,16 +2355,10 @@ impl GpuDevice for CudaDevice {
             let mut dev: sys::CUdevice = 0;
             // SAFETY: the context is current; writes one device ordinal.
             cu(unsafe { sys::cuCtxGetDevice(&mut dev) })?;
-            let get = |attr: sys::CUdevice_attribute_enum| -> Result<u32> {
-                let mut value = 0i32;
-                // SAFETY: writes one int for a valid attribute of `dev`.
-                cu(unsafe { sys::cuDeviceGetAttribute(&mut value, attr, dev) })?;
-                Ok(u32::try_from(value).unwrap_or(0))
-            };
             Ok((
-                get(sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_WARP_SIZE)?,
-                get(sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?,
-                get(sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
+                device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_WARP_SIZE)?,
+                device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?,
+                device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
             ))
         });
         let mut caps = ComputeCaps::scalar_only();
@@ -2374,17 +2401,12 @@ impl GpuDevice for CudaDevice {
     fn memory_budget(&self) -> Option<MemoryBudget> {
         self.shared
             .with_current(|| {
-                let (mut free, mut total) = (0u64, 0u64);
-                // SAFETY: context is current; each pointer is 8 bytes.
-                cu(unsafe {
-                    sys::cuMemGetInfo_v2(
-                        (&raw mut free).cast::<sys::size_t>(),
-                        (&raw mut total).cast::<sys::size_t>(),
-                    )
-                })?;
+                let (mut free, mut total) = (0, 0);
+                // SAFETY: context is current; writes two sizes.
+                cu(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) })?;
                 Ok(MemoryBudget {
-                    device_local: total,
-                    budget: free,
+                    device_local: total as u64,
+                    budget: free as u64,
                     usage: 0,
                 })
             })
@@ -4037,16 +4059,16 @@ mod tests {
         if !inst.initialized {
             return;
         }
-        let Ok(devices) = Cuda::list_devices() else {
+        let Ok(devices) = devices() else {
             return;
         };
-        let Some(dev) = devices.first() else {
+        let Some(&dev) = devices.first() else {
             return;
         };
-        let sm = dev
-            .compute_capability()
-            .map(|v| (v.major, v.minor))
-            .expect("compute capability");
+        let sm = (
+            device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).unwrap(),
+            device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).unwrap(),
+        );
         let image = nvrtc_compile(VEC_ADD_CUDA.as_bytes(), sm).expect("compile for device");
         assert!(
             matches!(image, ModuleImage::Cubin(_)),
