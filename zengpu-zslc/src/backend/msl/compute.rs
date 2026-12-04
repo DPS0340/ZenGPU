@@ -6,8 +6,8 @@ use crate::backend::msl::{ENTRY, MslShader};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{
-    AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_use_subgroup_query,
-    stmts_use_workgroup_reduce,
+    AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_load_image,
+    stmts_store_image, stmts_use_subgroup_query, stmts_use_workgroup_reduce,
 };
 use crate::ir::typeck::{ComputeTypeCtx, frag_parts, type_of_compute_expr, u32_vec_lanes};
 use crate::ir::types::{FloatFormat, FragUse, IntWidth, Signedness, Type, TypeId};
@@ -267,10 +267,17 @@ inline uint zsl_byte_perm(uint a, uint b, uint sel) {
         let _ = writeln!(s, "    texture2d<float> {t} [[texture({i})]],");
         let _ = writeln!(s, "    sampler {t}_smp [[sampler({i})]],");
     }
+    // read_write needs read-write texture tier 2 for most formats (an Intel Mac has tier 1), so
+    // only an image both loaded and stored asks for it
     for (i, t) in images.iter().enumerate() {
+        let access = match (stmts_load_image(&e.body, t), stmts_store_image(&e.body, t)) {
+            (true, true) => "read_write",
+            (false, true) => "write",
+            _ => "read",
+        };
         let _ = writeln!(
             s,
-            "    texture2d<float, access::read_write> {t} [[texture({})]],",
+            "    texture2d<float, access::{access}> {t} [[texture({})]],",
             textures.len() + i
         );
     }

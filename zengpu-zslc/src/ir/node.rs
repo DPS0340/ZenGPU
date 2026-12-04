@@ -832,6 +832,29 @@ pub enum IrBinOp {
     Shr,
 }
 
+/// True if `stmts` store to `image`, nested ones included.
+pub fn stmts_store_image(stmts: &[IrStmt], image: &str) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        IrStmt::ImageStore { image: to, .. } => to == image,
+        IrStmt::If { then, else_, .. } => {
+            stmts_store_image(then, image)
+                || else_
+                    .as_deref()
+                    .is_some_and(|s| stmts_store_image(s, image))
+        }
+        IrStmt::For { body, .. } => stmts_store_image(body, image),
+        _ => false,
+    })
+}
+
+/// True if `stmts` load a texel of `image`, nested ones included.
+pub fn stmts_load_image(stmts: &[IrStmt], image: &str) -> bool {
+    stmts_any_expr(
+        stmts,
+        &|e| matches!(e, IrExpr::Texel { tex, op: TexelOp::Load, .. } if tex == image),
+    )
+}
+
 /// True if `pred` holds for any expression in `stmts`, nested ones included.
 pub fn stmts_any_expr(stmts: &[IrStmt], pred: &impl Fn(&IrExpr) -> bool) -> bool {
     stmts.iter().any(|stmt| stmt_any_expr(stmt, pred))

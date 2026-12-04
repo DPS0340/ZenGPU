@@ -2646,11 +2646,35 @@ int main() {{
         for want in [
             "texture2d<float> src [[texture(0)]]",
             "sampler src_smp [[sampler(0)]]",
-            "texture2d<float, access::read_write> dst [[texture(1)]]",
+            "texture2d<float, access::write> dst [[texture(1)]]",
             "src.read(uint2(x, y)).r",
             "src.sample(src_smp, float2(",
             "dst.write(float4(",
             "dst.get_width()",
+        ] {
+            assert!(src.contains(want), "missing `{want}` in\n{src}");
+        }
+    }
+
+    #[test]
+    fn msl_images_ask_only_for_the_access_they_use() {
+        let module = parse_compute(
+            r#"
+            @workgroup_size(8, 8)
+            kernel k(a: image, b: image, c: image, id: global_id) {
+                if id.x < a.width() {
+                    c.store(id.x, id.y, a.load(id.x, id.y).r + b.load(id.x, id.y).g, 0.0, 0.0, 1.0)
+                    b.store(id.x, id.y, 0.0, 0.0, 0.0, 1.0)
+                }
+            }
+        "#,
+        )
+        .expect("parse");
+        let src = msl::lower_compute(&module).expect("lower to MSL").source;
+        for want in [
+            "texture2d<float, access::read> a [[texture(0)]]",
+            "texture2d<float, access::read_write> b [[texture(1)]]",
+            "texture2d<float, access::write> c [[texture(2)]]",
         ] {
             assert!(src.contains(want), "missing `{want}` in\n{src}");
         }
