@@ -230,7 +230,7 @@ impl Inner {
     fn texture_storage(&self, desc: &TextureDesc) -> MTLStorageMode {
         if desc.format.is_depth_stencil() || desc.samples > 1 {
             MTLStorageMode::Private
-        } else if shared_memory(&self.device) {
+        } else if shared_textures(&self.device) {
             MTLStorageMode::Shared
         } else {
             MTLStorageMode::Managed
@@ -238,10 +238,16 @@ impl Inner {
     }
 }
 
-/// Whether the CPU and GPU share memory, so textures can be `Shared`. Always on iOS, which has no
-/// `Managed` mode: the simulator reports no unified memory even so.
+/// Whether the CPU and GPU share memory. Always on iOS, which has no `Managed` mode: the simulator
+/// reports no unified memory even so.
 pub(super) fn shared_memory(device: &metal::DeviceRef) -> bool {
     cfg!(target_os = "ios") || device.has_unified_memory()
+}
+
+/// Whether textures can be `Shared`: Apple GPUs only. An Intel GPU shares memory too, but Metal's
+/// validation refuses `Shared` textures there.
+fn shared_textures(device: &metal::DeviceRef) -> bool {
+    cfg!(target_os = "ios") || device.supports_family(MTLGPUFamily::Apple1)
 }
 
 /// A depth buffer made by [`MetalDevice::create_depth_target`]. Its texture goes with it.
