@@ -57,7 +57,6 @@ pub(crate) struct TextureTable {
     pub(crate) depth: bool,
     encoder: ArgumentEncoder,
     buffer: Buffer,
-    stride: u64,
     /// Each slot's contents: passes make them resident, and compute binds them.
     bound: Vec<Option<(Texture, SamplerState)>>,
 }
@@ -109,8 +108,9 @@ impl TextureTable {
     }
 
     fn from_encoder(device: &DeviceRef, encoder: ArgumentEncoder, tier1: bool) -> Self {
-        let align = encoder.alignment().max(1);
-        let stride = encoder.encoded_length().div_ceil(align) * align;
+        // one entry as the shader steps `zsl_textures[i]`: the encoded length, not rounded to the
+        // encoder's alignment, which is larger on some GPUs (Intel: 16 and 32)
+        let stride = encoder.encoded_length();
         let buffer = device.new_buffer(
             if tier1 {
                 stride
@@ -124,7 +124,6 @@ impl TextureTable {
             depth: false,
             encoder,
             buffer,
-            stride,
             bound: vec![None; TABLE_CAPACITY as usize],
         }
     }
@@ -135,8 +134,9 @@ impl TextureTable {
             return false;
         };
         if !self.tier1 {
+            // Metal places the element where the shader reads it
             self.encoder
-                .set_argument_buffer(&self.buffer, u64::from(slot) * self.stride);
+                .set_argument_buffer_to_element(u64::from(slot), &self.buffer, 0);
             self.encoder.set_texture(0, texture);
             self.encoder.set_sampler_state(1, sampler);
         }
