@@ -250,6 +250,30 @@ fn shared_textures(device: &metal::DeviceRef) -> bool {
     cfg!(target_os = "ios") || device.supports_family(MTLGPUFamily::Apple1)
 }
 
+/// Whether Metal is OpenCore Legacy Patcher's copy of an older Metal, for GPUs macOS dropped.
+/// It reports argument buffers and then aborts making their encoder.
+#[cfg(target_os = "macos")]
+fn legacy_metal() -> bool {
+    use std::ffi::{CStr, c_char};
+    unsafe extern "C" {
+        fn _dyld_image_count() -> u32;
+        fn _dyld_get_image_name(index: u32) -> *const c_char;
+    }
+    // SAFETY: dyld's image list. A name is null only for an image unloaded meanwhile.
+    (0..unsafe { _dyld_image_count() }).any(|i| {
+        let name = unsafe { _dyld_get_image_name(i) };
+        !name.is_null()
+            && unsafe { CStr::from_ptr(name) }
+                .to_bytes()
+                .ends_with(b"/MetalOld.dylib")
+    })
+}
+
+#[cfg(target_os = "ios")]
+fn legacy_metal() -> bool {
+    false
+}
+
 /// A depth buffer made by [`MetalDevice::create_depth_target`]. Its texture goes with it.
 pub struct DepthTarget {
     inner: Arc<Inner>,
@@ -368,6 +392,11 @@ impl MetalDevice {
     }
 
     pub(crate) fn new(device: Device) -> Result<Self> {
+        if legacy_metal() {
+            return Err(GpuError::Unsupported(
+                "metal: the legacy Metal of a patched macOS aborts on argument buffers".into(),
+            ));
+        }
         let queue = device.new_command_queue();
         let table = TextureTable::new(&device)?;
         let depth_table = TextureTable::depth(&device)?;
@@ -1825,5 +1854,18 @@ impl GpuDevice for MetalDevice {
             cycle_id,
             vec![cmd],
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_metal_refuses_the_device() {
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        assert_eq!(MetalDevice::new(device).is_err(), legacy_metal());
     }
 }

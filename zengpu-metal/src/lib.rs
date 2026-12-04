@@ -1151,13 +1151,9 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn buffer_write_read_round_trip() {
-        let inst = MetalInstance::new();
-        let Some(adapter) = inst.request_adapter(AdapterRequest::default()) else {
+        let Some(device) = open_metal() else {
             return;
         };
-        let device = adapter
-            .open(DeviceRequest::default())
-            .expect("open MTLDevice");
 
         let data: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
         let bytes = bytemuck_cast(&data);
