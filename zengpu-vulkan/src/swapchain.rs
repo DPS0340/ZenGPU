@@ -765,7 +765,13 @@ fn create_swapchain(
         return Ok((vk::SwapchainKHR::null(), Vec::new(), extent));
     }
 
-    let mut image_count = caps.min_image_count + 1;
+    // vsync takes two images, as a DXGI swap chain does: each costs a full frame of video
+    // memory. Mailbox needs a spare one to replace
+    let mut image_count = if present_mode == vk::PresentModeKHR::FIFO {
+        caps.min_image_count.max(2)
+    } else {
+        caps.min_image_count + 1
+    };
     if caps.max_image_count > 0 {
         image_count = image_count.min(caps.max_image_count);
     }
