@@ -1987,6 +1987,88 @@ mod tests {
         }
     }
 
+    fn clear_attachment(target: TargetHandle) -> ColorAttachment {
+        ColorAttachment {
+            target,
+            load: LoadOp::Clear(CLEAR),
+            store: true,
+            sample_after: false,
+        }
+    }
+
+    #[test]
+    fn too_many_color_attachments_fail_the_list() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let made: Vec<_> = (0..5)
+            .map(|_| render_target(device, Format::Rgba8Unorm, 2, 2))
+            .collect();
+        let color: Vec<_> = made.iter().map(|&(_, t)| clear_attachment(t)).collect();
+        let mut cmd = device.create_command_list().unwrap();
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &color,
+            depth: None,
+        });
+        cmd.end_render_pass();
+        assert!(device.submit_and_wait(cmd).is_err());
+        for (tex, _) in made {
+            device.destroy_texture(tex);
+        }
+    }
+
+    #[test]
+    fn draw_outside_a_render_pass_fails_the_list() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let mut cmd = device.create_command_list().unwrap();
+        cmd.draw(0..3, 0..1);
+        assert!(device.submit_and_wait(cmd).is_err());
+    }
+
+    #[test]
+    fn attachments_of_different_sizes_fail_the_list() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let (a, ta) = render_target(device, Format::Rgba8Unorm, 2, 2);
+        let (b, tb) = render_target(device, Format::Rgba8Unorm, 4, 4);
+        let color = [clear_attachment(ta), clear_attachment(tb)];
+        let mut cmd = device.create_command_list().unwrap();
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &color,
+            depth: None,
+        });
+        cmd.end_render_pass();
+        assert!(device.submit_and_wait(cmd).is_err());
+        device.destroy_texture(a);
+        device.destroy_texture(b);
+    }
+
+    #[test]
+    fn nested_render_pass_fails_the_list() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let (tex, target) = render_target(device, Format::Rgba8Unorm, 2, 2);
+        let color = [clear_attachment(target)];
+        let desc = RenderPassDesc {
+            color: &color,
+            depth: None,
+        };
+        let mut cmd = device.create_command_list().unwrap();
+        cmd.begin_render_pass(&desc);
+        cmd.begin_render_pass(&desc);
+        cmd.end_render_pass();
+        assert!(device.submit_and_wait(cmd).is_err());
+        device.destroy_texture(tex);
+    }
+
     #[test]
     fn fence_released_during_a_wait_is_parked_until_it_ends() {
         let Some(dev) = try_graphics_device() else {

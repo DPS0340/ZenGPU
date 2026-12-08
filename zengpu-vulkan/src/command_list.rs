@@ -291,6 +291,8 @@ pub struct VulkanCommandList {
     /// The first command that could not be recorded. Later binds, draws and dispatches are
     /// skipped and the submit returns it.
     error: Option<GpuError>,
+    /// A render pass is open.
+    in_pass: bool,
     /// Handles `bind_checked` took, checked again at submit.
     checked_buffers: HashSet<BufferHandle>,
     checked_textures: HashSet<TextureHandle>,
@@ -497,6 +499,7 @@ impl VulkanCommandList {
             pending_depth_read: None,
             tracked: Vec::new(),
             error: None,
+            in_pass: false,
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
             used: HashSet::new(),
@@ -529,6 +532,20 @@ impl VulkanCommandList {
         self.current_push_bytes = 0;
         self.current_vertex_buffers = [None; MAX_VERTEX_BUFFERS];
         self.current_index_buffer = None;
+    }
+
+    /// Whether a draw may record: no earlier error and a render pass open.
+    fn can_draw(&mut self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if !self.in_pass {
+            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                "draw outside a render pass".into(),
+            )));
+            return false;
+        }
+        true
     }
 
     /// The error a submit returns after running what was recorded before it. Handles from
@@ -1111,12 +1128,45 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn begin_render_pass(&mut self, desc: &RenderPassDesc<'_>) {
-        assert!(
-            desc.color.len() <= MAX_COLOR_ATTACHMENTS,
-            "render pass has {} color attachments, but ZenGPU currently supports at most {}",
-            desc.color.len(),
-            MAX_COLOR_ATTACHMENTS
-        );
+        if self.error.is_some() {
+            return;
+        }
+        if self.in_pass {
+            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                "begin_render_pass inside a render pass".into(),
+            )));
+            return;
+        }
+        if desc.color.len() > MAX_COLOR_ATTACHMENTS {
+            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
+                "render pass has {} color attachments, at most {} are supported",
+                desc.color.len(),
+                MAX_COLOR_ATTACHMENTS
+            ))));
+            return;
+        }
+        // every attachment live and one size, before anything is recorded
+        {
+            let targets = self.render_targets.lock().unwrap();
+            let mut extent = None;
+            let handles = desc.color.iter().map(|a| a.target).chain(desc.depth.map(|d| d.target));
+            for handle in handles {
+                let Some(rt) = targets.get(handle) else {
+                    let error = stale(handle, &targets);
+                    drop(targets);
+                    self.fail(error);
+                    return;
+                };
+                let size = (rt.extent.width, rt.extent.height);
+                if *extent.get_or_insert(size) != size {
+                    drop(targets);
+                    self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                        "render pass attachments differ in size".into(),
+                    )));
+                    return;
+                }
+            }
+        }
         let mut color_attachments = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
         let mut pending_shader_read = [None; MAX_COLOR_ATTACHMENTS];
         let mut extent = vk::Extent2D::default();
@@ -1125,9 +1175,18 @@ impl RenderCommands for VulkanCommandList {
         let render_targets = Arc::clone(&self.render_targets);
         let targets = render_targets.lock().unwrap();
         for (i, att) in desc.color.iter().enumerate() {
-            if let Some((info, e)) = self.color_attachment_info(&targets, att, uploaded[i]) {
-                color_attachments[i] = info;
-                extent = e;
+            match self.color_attachment_info(&targets, att, uploaded[i]) {
+                Some((info, e)) => {
+                    color_attachments[i] = info;
+                    extent = e;
+                }
+                // destroyed since the check above
+                None => {
+                    let error = stale(att.target, &targets);
+                    drop(targets);
+                    self.fail(error);
+                    return;
+                }
             }
             if att.sample_after {
                 pending_shader_read[i] = Some(att.target);
@@ -1152,7 +1211,13 @@ impl RenderCommands for VulkanCommandList {
             .chain(desc.depth.map(|d| d.target))
             .filter_map(|target| targets.get(target)?.texture)
             .collect();
+        let depth_stale = depth_info.is_none().then(|| desc.depth.map(|d| d.target)).flatten();
+        let depth_error = depth_stale.map(|t| stale(t, &targets));
         drop(targets);
+        if let Some(error) = depth_error {
+            self.fail(error);
+            return;
+        }
         if !backing.is_empty() {
             let textures = self.textures.lock().unwrap();
             for texture in backing {
@@ -1182,6 +1247,7 @@ impl RenderCommands for VulkanCommandList {
                 .dynamic_rendering
                 .cmd_begin_rendering(self.cmd, &rendering_info);
         }
+        self.in_pass = true;
     }
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle) {
@@ -1373,7 +1439,7 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        if self.error.is_some() {
+        if !self.can_draw() {
             return;
         }
         unsafe {
@@ -1388,7 +1454,7 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if self.error.is_some() {
+        if !self.can_draw() {
             return;
         }
         unsafe {
@@ -1404,6 +1470,9 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw_indirect(&mut self, buffer: BufferHandle, offset: u64, draw_count: u32, stride: u32) {
+        if !self.can_draw() {
+            return;
+        }
         let Some(vk_buf) = self.buffer(buffer) else {
             return;
         };
@@ -1436,6 +1505,9 @@ impl RenderCommands for VulkanCommandList {
         draw_count: u32,
         stride: u32,
     ) {
+        if !self.can_draw() {
+            return;
+        }
         let Some(vk_buf) = self.buffer(buffer) else {
             return;
         };
@@ -1469,6 +1541,9 @@ impl RenderCommands for VulkanCommandList {
         max_draws: u32,
         stride: u32,
     ) {
+        if !self.can_draw() {
+            return;
+        }
         let (Some(draws), Some(counts)) = (self.buffer(buffer), self.buffer(count_buffer)) else {
             return;
         };
@@ -1502,6 +1577,9 @@ impl RenderCommands for VulkanCommandList {
         max_draws: u32,
         stride: u32,
     ) {
+        if !self.can_draw() {
+            return;
+        }
         let (Some(draws), Some(counts)) = (self.buffer(buffer), self.buffer(count_buffer)) else {
             return;
         };
@@ -1596,6 +1674,16 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn end_render_pass(&mut self) {
+        // a pass that never began (error, or none open) has nothing to end
+        if !self.in_pass {
+            if self.error.is_none() {
+                self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                    "end_render_pass outside a render pass".into(),
+                )));
+            }
+            return;
+        }
+        self.in_pass = false;
         unsafe {
             self.inner.dynamic_rendering.cmd_end_rendering(self.cmd);
         }
