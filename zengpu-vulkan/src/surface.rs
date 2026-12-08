@@ -1,13 +1,13 @@
 //! Presentable surface over [`Swapchain`]. Callers use only `configure`, `resize`, `acquire` and
 //! `present`, never `vk::SwapchainKHR` or framebuffers.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use zengpu_hal::{
-    Acquire, Frame, GpuError, Result, SlotMap, Surface, SurfaceConfig, TargetHandle, WindowHandles,
-    marker,
+    Acquire, Frame, GpuError, Result, SlotMap, Surface, SurfaceConfig, SurfaceError,
+    TargetHandle, UsageError, WindowHandles, marker,
 };
 
 use crate::command_list::{COLOR_SUBRESOURCE, CmdListPool, VulkanCommandList};
@@ -21,7 +21,18 @@ const FRAMES_IN_FLIGHT: usize = 3;
 pub struct VulkanFrame {
     state: BeginFrame,
     target: TargetHandle,
+    token: FrameToken,
 }
+
+/// Identity of one acquire: surface, swapchain build, acquire serial.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FrameToken {
+    surface: u64,
+    generation: u64,
+    acquisition: u64,
+}
+
+static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Frame for VulkanFrame {
     fn target(&self) -> TargetHandle {
@@ -40,8 +51,12 @@ pub struct VulkanSurface {
     /// Command buffer for in-flight slot `current`. Returned to the pool once that slot's
     /// fence signals.
     pending_cmd: Mutex<Vec<[Option<vk::CommandBuffer>; 2]>>,
-    /// The frame handed out and not yet presented: `(current, index)`.
-    outstanding: Mutex<Option<(usize, u32)>>,
+    /// The frame handed out and not yet presented: `(current, index, token)`.
+    outstanding: Mutex<Option<(usize, u32, FrameToken)>>,
+    id: u64,
+    /// Bumped whenever the swapchain is rebuilt.
+    generation: AtomicU64,
+    acquisitions: AtomicU64,
 }
 
 impl VulkanSurface {
@@ -59,6 +74,9 @@ impl VulkanSurface {
             targets: Mutex::new(Vec::new()),
             pending_cmd: Mutex::new(vec![[None; 2]; FRAMES_IN_FLIGHT]),
             outstanding: Mutex::new(None),
+            id: NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
+            acquisitions: AtomicU64::new(0),
         };
         surface.rebuild_targets();
         Ok(surface)
@@ -67,6 +85,7 @@ impl VulkanSurface {
     /// Re-register the swapchain's images as render targets, dropping the old ones. Called on
     /// creation and on any recreation reported by `begin_frame`/`end_frame`.
     fn rebuild_targets(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let images = self.swapchain.images();
         let image_views = self.swapchain.image_views();
         let format = self.swapchain.raw_format();
@@ -95,7 +114,7 @@ impl VulkanSurface {
     /// Presents a frame that was acquired and then dropped, so its image, semaphore and slot come
     /// back. What it shows is undefined; the next frame draws over it.
     fn recover_dropped(&self) -> Result<()> {
-        let Some((current, index)) = self.outstanding.lock().unwrap().take() else {
+        let Some((current, index, _)) = self.outstanding.lock().unwrap().take() else {
             return Ok(());
         };
         let target = self.targets.lock().unwrap()[index as usize];
@@ -186,16 +205,32 @@ impl Surface for VulkanSurface {
                     self.cmd_list_pool.release(cmd);
                 }
                 let target = self.targets.lock().unwrap()[index as usize];
-                *self.outstanding.lock().unwrap() = Some((current, index));
+                let token = FrameToken {
+                    surface: self.id,
+                    generation: self.generation.load(Ordering::Acquire),
+                    acquisition: self.acquisitions.fetch_add(1, Ordering::Relaxed),
+                };
+                *self.outstanding.lock().unwrap() = Some((current, index, token));
                 Ok(Acquire::Frame(VulkanFrame {
                     state: BeginFrame::Image { current, index },
                     target,
+                    token,
                 }))
             }
         }
     }
 
     fn present(&self, frame: VulkanFrame, mut list: VulkanCommandList) -> Result<()> {
+        // a stale or foreign token never reaches the swapchain; the list just drops
+        if frame.token.surface != self.id {
+            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                "frame belongs to another surface".to_string(),
+            )));
+        }
+        let current_token = self.outstanding.lock().unwrap().map(|(_, _, token)| token);
+        if current_token != Some(frame.token) {
+            return Err(GpuError::Surface(SurfaceError::Outdated));
+        }
         // the frame still goes out so its slot comes back, then the error is returned
         let recorded = list.take_error();
         if self.inner.lost.load(Ordering::Acquire) {
@@ -420,5 +455,85 @@ mod tests {
         });
         list.end_render_pass();
         surface.present(frame, list).expect("present");
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop and Vulkan presentation device"]
+    fn stale_frame_token_is_rejected() {
+        let _guard = crate::test_gpu_lock();
+        let instance = VulkanInstance::new_with_surface().expect("Vulkan instance");
+        let adapter = instance.request_graphics_adapter().expect("adapter");
+        let device = adapter
+            .open_graphics(DeviceRequest::default())
+            .expect("device");
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let window = Window(unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                64,
+                64,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        });
+        let handles = WindowHandles::from_raw(
+            WindowHandle::Win32(Win32WindowHandle {
+                hwnd: NonZeroIsize::new(window.0 as isize).expect("window"),
+                hinstance: None,
+            }),
+            DisplayHandle::Windows,
+        );
+        let config = SurfaceConfig {
+            width: 64,
+            height: 64,
+            format: zengpu_hal::Format::Bgra8Unorm,
+            present_mode: zengpu_hal::PresentMode::Fifo,
+        };
+        let surface = device.create_surface(&handles, config).expect("surface");
+        let acquire = |surface: &VulkanSurface| {
+            (0..10)
+                .find_map(|_| match surface.acquire().expect("acquire") {
+                    Acquire::Frame(frame) => Some(frame),
+                    Acquire::Skip => None,
+                })
+                .expect("drawable surface")
+        };
+        let draw = |frame: &VulkanFrame| {
+            let mut list = device.create_command_list().expect("command list");
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: frame.target(),
+                    load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store: true,
+                    sample_after: false,
+                }],
+                depth: None,
+            });
+            list.end_render_pass();
+            list
+        };
+
+        let first = acquire(&surface);
+        let first_list = draw(&first);
+        let second = acquire(&surface);
+        assert!(surface.present(first, first_list).is_err());
+        let second_list = draw(&second);
+        surface.present(second, second_list).expect("present");
+
+        // a token from another surface is rejected too
+        let other = device.create_surface(&handles, config);
+        if let Ok(other) = other {
+            let foreign = acquire(&other);
+            let current = acquire(&surface);
+            let list = draw(&current);
+            assert!(surface.present(foreign, list).is_err());
+        }
     }
 }
