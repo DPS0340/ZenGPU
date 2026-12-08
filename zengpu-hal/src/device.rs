@@ -103,6 +103,12 @@ pub trait GpuDevice: Send + Sync {
         Err(GpuError::Unsupported("texture usage query".into()))
     }
 
+    /// Whether submitted work that is not finished still uses `buffer`, so a write would fail.
+    /// Never blocks. The default returns `false`.
+    fn buffer_busy(&self, _buffer: BufferHandle) -> bool {
+        false
+    }
+
     /// Copies `data` into `buffer` and returns once it is visible to later work. Waits only for
     /// pending submissions that use `buffer`, never for unrelated work.
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()>;

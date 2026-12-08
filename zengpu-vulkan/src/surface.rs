@@ -238,6 +238,7 @@ impl Surface for VulkanSurface {
             ));
         };
 
+        let uses = list.used_buffers();
         let cmd = list.raw();
         self.transition_to_present(cmd, frame.target);
         unsafe {
@@ -250,7 +251,7 @@ impl Surface for VulkanSurface {
         // from here the frame is submitted or failed for good; either way not dropped
         let cmd = list.take_cmd();
         self.outstanding.lock().unwrap().take();
-        let recreated = self.swapchain.end_frame(&frame.state, cmd)?;
+        let recreated = self.swapchain.end_frame_using(&frame.state, cmd, &uses)?;
         self.pending_cmd.lock().unwrap()[current] = Some(cmd);
         if recreated {
             self.rebuild_targets();

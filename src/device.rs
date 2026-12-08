@@ -89,6 +89,11 @@ impl Device {
         self.inner.texture_usage(texture)
     }
 
+    /// Whether unfinished submitted work still uses `buffer`. Never blocks.
+    pub fn buffer_busy(&self, buffer: BufferHandle) -> bool {
+        self.inner.buffer_busy(buffer)
+    }
+
     pub fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
         self.inner.write_buffer(buffer, offset, data)
     }
@@ -333,6 +338,10 @@ impl GpuDevice for Device {
 
     fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
         self.inner.texture_usage(texture)
+    }
+
+    fn buffer_busy(&self, buffer: BufferHandle) -> bool {
+        self.inner.buffer_busy(buffer)
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {

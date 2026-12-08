@@ -45,6 +45,7 @@ use bindless::*;
 use open::SHARED_QUEUES_ONLY;
 pub(crate) use open::{physical_device_limits, queue_family};
 use submission::*;
+pub(crate) use submission::VulkanLifetimeState;
 
 use format::*;
 
@@ -405,9 +406,16 @@ impl VulkanDevice {
         self.inner.lost.store(true, Ordering::Release);
     }
 
-    pub(crate) fn buffer_busy(&self, index: u32) -> bool {
+    /// Reaps finished lists first, so work that is done no longer counts. Does not block.
+    pub(crate) fn slot_busy(&self, index: u32) -> bool {
+        let _ = self.reap_in_flight();
         let completed = self.inner.serials.completed();
         self.lifetime.lock().unwrap().buffer_busy(index, completed)
+    }
+
+    /// For surfaces, which number their frames on the device's serials.
+    pub(crate) fn lifetime(&self) -> Arc<Mutex<VulkanLifetimeState>> {
+        Arc::clone(&self.lifetime)
     }
 
     pub(crate) fn collect_garbage(&self) {
@@ -2637,6 +2645,50 @@ mod tests {
         );
         let list = device.create_command_list().unwrap();
         device.submit_and_wait(list).unwrap();
+    }
+
+    /// A buffer a submitted list binds stays busy until the list is waited on. A list dropped
+    /// before its submit marks nothing.
+    #[test]
+    fn a_submitted_list_keeps_its_buffers_busy_until_it_finishes() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let make = || {
+            device
+                .create_buffer(BufferDesc {
+                    size: 16,
+                    usage: BufferUsage::VERTEX | BufferUsage::INDEX,
+                    memory: MemoryUsage::Upload,
+                })
+                .unwrap()
+        };
+        let (vertex, index, dropped) = (make(), make(), make());
+
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, dropped, 0);
+        drop(list);
+        assert!(!device.buffer_busy(dropped));
+
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, vertex, 0);
+        list.set_index_buffer(index, 0, zengpu_hal::IndexFormat::U16);
+        let serial = device.submit_list(list).unwrap();
+        // no reap has run, so the serial is still open here
+        let completed = device.inner.serials.completed();
+        let lifetime = device.lifetime.lock().unwrap();
+        assert!(lifetime.buffer_busy(vertex.index(), completed));
+        assert!(lifetime.buffer_busy(index.index(), completed));
+        assert!(!lifetime.buffer_busy(dropped.index(), completed));
+        drop(lifetime);
+
+        device.wait_serial(serial).unwrap();
+        assert!(!device.buffer_busy(vertex));
+        assert!(!device.buffer_busy(index));
+        for buffer in [vertex, index, dropped] {
+            device.destroy_buffer(buffer);
+        }
     }
 
     /// A list dropped without a submit gives its buffer back, so no new command pool is made.

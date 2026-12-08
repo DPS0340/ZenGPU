@@ -301,11 +301,15 @@ impl GpuDevice for VulkanDevice {
         Ok(hal_texture_usage(texture.usage))
     }
 
+    fn buffer_busy(&self, buffer: BufferHandle) -> bool {
+        self.slot_busy(buffer.index())
+    }
+
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
-        if self.buffer_busy(buffer.index()) {
+        if self.slot_busy(buffer.index()) {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
                 "write_buffer cannot change a buffer pending GPU work still uses".into(),
             )));
@@ -340,7 +344,7 @@ impl GpuDevice for VulkanDevice {
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
-        if self.buffer_busy(buffer.index()) {
+        if self.slot_busy(buffer.index()) {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
                 "read_buffer cannot read a buffer pending GPU work still uses".into(),
             )));
@@ -382,7 +386,7 @@ impl GpuDevice for VulkanDevice {
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
-        if self.buffer_busy(buffer.index()) {
+        if self.slot_busy(buffer.index()) {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
                 "read_buffer_into cannot read a buffer pending GPU work still uses".into(),
             )));
@@ -427,7 +431,7 @@ impl GpuDevice for VulkanDevice {
         len: u64,
     ) -> Result<()> {
         let buffers = self.buffers.lock().unwrap();
-        if self.buffer_busy(src.index()) || self.buffer_busy(dst.index()) {
+        if self.slot_busy(src.index()) || self.slot_busy(dst.index()) {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
                 "copy_buffer cannot touch a buffer pending GPU work still uses".into(),
             )));

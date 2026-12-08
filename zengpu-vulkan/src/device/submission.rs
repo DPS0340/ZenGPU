@@ -143,7 +143,7 @@ impl QueueSerials {
 }
 
 #[derive(Default)]
-pub(super) struct VulkanLifetimeState {
+pub(crate) struct VulkanLifetimeState {
     /// Destroyed while work pending: freed when that work finishes.
     pub(super) deferred: Vec<(u64, DeferredVulkanResource)>,
     /// Last submission per buffer (by bindless index).
@@ -158,7 +158,7 @@ impl VulkanLifetimeState {
     }
 
     /// Keeps the latest serial: lanes number submissions and record them in either order.
-    pub(super) fn mark_used(&mut self, indices: &[u32], serial: u64) {
+    pub(crate) fn mark_used(&mut self, indices: &[u32], serial: u64) {
         for &index in indices {
             let last = self.buffer_use.entry(index).or_insert(serial);
             *last = (*last).max(serial);

@@ -50,6 +50,7 @@ impl VulkanDevice {
     /// before it is submitted.
     pub fn submit_list(&self, mut list: VulkanCommandList) -> Result<u64> {
         let recorded = list.take_error();
+        let uses = list.used_buffers();
         self.reap_in_flight()?;
         let cmd = list.take_cmd();
         let pool = Arc::clone(&list.pool);
@@ -83,6 +84,7 @@ impl VulkanDevice {
         };
         match submitted {
             Ok(serial) => {
+                self.lifetime.lock().unwrap().mark_used(&uses, serial);
                 self.in_flight.lock().unwrap().push(RawSubmit {
                     cmd,
                     fence,
@@ -121,7 +123,7 @@ impl VulkanDevice {
     }
 
     /// Takes back finished lists from [`Self::submit_list`] without blocking.
-    fn reap_in_flight(&self) -> Result<()> {
+    pub(super) fn reap_in_flight(&self) -> Result<()> {
         let mut pending = self.in_flight.lock().unwrap();
         let mut index = 0;
         while index < pending.len() {
@@ -167,6 +169,7 @@ impl VulkanDevice {
     /// Blocks until the GPU finishes it. Errors as [`Self::submit_list`].
     pub fn submit_and_wait(&self, mut list: VulkanCommandList) -> Result<()> {
         let recorded = list.take_error();
+        let uses = list.used_buffers();
         let cmd = list.take_cmd();
         let pool = Arc::clone(&list.pool);
         let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
@@ -199,6 +202,7 @@ impl VulkanDevice {
         };
         match submitted {
             Ok(serial) => {
+                self.lifetime.lock().unwrap().mark_used(&uses, serial);
                 self.finish_raw(RawSubmit {
                     cmd,
                     fence,

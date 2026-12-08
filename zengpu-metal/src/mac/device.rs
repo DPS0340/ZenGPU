@@ -642,8 +642,8 @@ impl MetalDevice {
         Ok(())
     }
 
-    /// Fails while async work uses the buffer. Its contents belong to the GPU until done.
-    fn ensure_not_busy(&self, index: u32, op: &str) -> Result<()> {
+    /// Whether async work still uses the buffer. Drops finished work first.
+    fn is_busy(&self, index: u32) -> Result<bool> {
         let mut in_flight = lock(&self.inner.in_flight)?;
         in_flight.retain(|(cmd, _)| {
             !matches!(
@@ -651,7 +651,12 @@ impl MetalDevice {
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
             )
         });
-        if in_flight.iter().any(|(_, slots)| slots.contains(&index)) {
+        Ok(in_flight.iter().any(|(_, slots)| slots.contains(&index)))
+    }
+
+    /// Fails while async work uses the buffer. Its contents belong to the GPU until done.
+    fn ensure_not_busy(&self, index: u32, op: &str) -> Result<()> {
+        if self.is_busy(index)? {
             return Err(UsageError::BindingMismatch(format!(
                 "metal: {op} cannot touch a buffer pending GPU work still uses"
             ))
@@ -1285,6 +1290,10 @@ impl GpuDevice for MetalDevice {
             .get(texture)
             .ok_or_else(|| stale(texture, &textures))?;
         Ok(texture.desc.usage)
+    }
+
+    fn buffer_busy(&self, buffer: BufferHandle) -> bool {
+        self.is_busy(buffer.index()).unwrap_or(false)
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {

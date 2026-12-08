@@ -15,7 +15,7 @@ use ash::{Device, khr, vk};
 use zengpu_hal::{GpuError, PresentMode, Result, SurfaceError};
 
 use crate::device::format::hal_format_to_vk;
-use crate::device::{VulkanDevice, VulkanDeviceInner};
+use crate::device::{VulkanDevice, VulkanDeviceInner, VulkanLifetimeState};
 use crate::instance::VulkanShared;
 #[cfg(target_os = "macos")]
 use crate::metal_layer::metal_layer_for;
@@ -55,6 +55,7 @@ pub enum BeginFrame {
 
 pub struct Swapchain {
     inner: Arc<VulkanDeviceInner>,
+    lifetime: Arc<Mutex<VulkanLifetimeState>>,
     surface_loader: khr::surface::Instance,
     swapchain_loader: khr::swapchain::Device,
     surface: vk::SurfaceKHR,
@@ -173,6 +174,7 @@ impl Swapchain {
 
         Ok(Self {
             inner,
+            lifetime: device.lifetime(),
             surface_loader,
             swapchain_loader,
             surface,
@@ -283,6 +285,17 @@ impl Swapchain {
     /// Submit `cmd` and present. `true` if the swapchain was recreated: rebuild framebuffers and
     /// depth before the next frame. No-op (`Ok(false)`) for `Skip` and `Recreated`.
     pub fn end_frame(&self, frame: &BeginFrame, cmd: vk::CommandBuffer) -> Result<bool> {
+        self.end_frame_using(frame, cmd, &[])
+    }
+
+    /// `end_frame` that also marks the buffer slots `uses` busy until this frame's serial
+    /// finishes, which `begin_frame` completes when the slot comes round again.
+    pub(crate) fn end_frame_using(
+        &self,
+        frame: &BeginFrame,
+        cmd: vk::CommandBuffer,
+        uses: &[u32],
+    ) -> Result<bool> {
         let (current, index) = match *frame {
             BeginFrame::Image { current, index } => (current, index),
             _ => return Ok(false),
@@ -316,6 +329,7 @@ impl Swapchain {
             }
             self.inner.serials.next()
         };
+        self.lifetime.lock().unwrap().mark_used(uses, serial);
         self.frame_state.lock().unwrap().serials[current] = serial;
 
         let mut res = self.resources.lock().unwrap();

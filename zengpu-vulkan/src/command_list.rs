@@ -225,6 +225,8 @@ pub struct VulkanCommandList {
     /// Handles `bind_checked` took, checked again at submit.
     checked_buffers: HashSet<BufferHandle>,
     checked_textures: HashSet<TextureHandle>,
+    /// Buffer slots recorded commands read or write, marked busy at submit.
+    used: HashSet<u32>,
 }
 
 /// A usage the handle at this position needs.
@@ -273,6 +275,7 @@ impl VulkanCommandList {
                 return None;
             }
         };
+        self.used.extend(bindings.buffers);
         unsafe {
             self.global_barrier(
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -364,6 +367,9 @@ impl VulkanCommandList {
             .map(|b| b.buffer)
             .ok_or_else(|| stale(handle, &buffers));
         drop(buffers);
+        if found.is_ok() {
+            self.used.insert(handle.index());
+        }
         found.map_err(|error| self.fail(error)).ok()
     }
 
@@ -401,7 +407,13 @@ impl VulkanCommandList {
             error: None,
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
+            used: HashSet::new(),
         }
+    }
+
+    /// Buffer slots this list's recorded commands use.
+    pub(crate) fn used_buffers(&self) -> Vec<u32> {
+        self.used.iter().copied().collect()
     }
 
     /// Keeps the first error and lets go of what is bound, so nothing draws with stale state.
@@ -957,6 +969,7 @@ impl RenderCommands for VulkanCommandList {
             self.fail(GpuError::Dispatch("bind before set_pipeline".into()));
             return;
         };
+        self.used.extend(bindings.buffers);
 
         let mut pc = [0u8; 256];
         let mut len = 0usize;
@@ -1238,6 +1251,7 @@ impl RenderCommands for VulkanCommandList {
             }
         };
         if self.compute_setup(pipeline, &bindings).is_some() {
+            self.used.insert(args.index());
             unsafe {
                 self.inner
                     .device
