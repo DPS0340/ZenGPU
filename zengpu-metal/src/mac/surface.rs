@@ -210,11 +210,12 @@ impl Surface for MetalSurface {
     }
 
     fn present(&self, frame: Self::Frame, list: Self::CommandList) -> Result<()> {
-        let cmd = list.finish();
+        // the frame still goes out, then the error is returned
+        let (cmd, recorded) = list.finish();
         cmd.present_drawable(&frame.drawable);
         self.inner.commit(&cmd);
         drop(frame);
-        Ok(())
+        recorded.map_or(Ok(()), Err)
     }
 }
 

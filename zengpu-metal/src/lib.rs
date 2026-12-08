@@ -1936,6 +1936,36 @@ mod graphics_tests {
         }
     }
 
+    /// A stale pipeline fails the submit and does not draw with the one bound before it.
+    #[test]
+    fn a_stale_pipeline_fails_the_submit() {
+        let Some(dev) = open() else { return };
+        let (tex, target) = color_target(&dev, 4, 4);
+        let p = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
+        let gone = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
+        dev.destroy_pipeline(gone);
+        let mut cmd = dev.create_command_list().expect("list");
+        let mut color = [ColorAttachment {
+            target,
+            load: LoadOp::DontCare,
+            store: true,
+            sample_after: false,
+        }];
+        cmd.begin_render_pass(&pass(
+            target,
+            LoadOp::clear_rgb(0.0, 0.0, 0.0),
+            None,
+            &mut color,
+        ));
+        cmd.set_pipeline(p);
+        cmd.set_pipeline(gone);
+        cmd.set_viewport_scissor(viewport(4, 4));
+        cmd.draw(0..3, 0..1);
+        cmd.end_render_pass();
+        assert!(dev.submit_and_wait(cmd).is_err());
+        assert!(pixels(&dev, tex, 4, 4).iter().all(|p| *p == BLACK));
+    }
+
     /// Texture picked by a push slot: the top-left texel lands at the top left.
     #[test]
     fn samples_the_texture_table_through_push_constants() {

@@ -13,8 +13,8 @@ use metal::{
 use objc::rc::autoreleasepool;
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
-    Bindings, BufferHandle, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands,
-    RenderPassDesc, Scalar, TargetHandle, ViewportScissor,
+    Bindings, BufferHandle, GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle,
+    RenderCommands, RenderPassDesc, Scalar, TargetHandle, ViewportScissor,
 };
 
 use super::convert;
@@ -33,9 +33,9 @@ const DRAW_INDIRECT_STRIDE: u64 = 16;
 /// Bytes per tightly packed `MTLDrawIndexedPrimitivesIndirectArguments`.
 const DRAW_INDEXED_INDIRECT_STRIDE: u64 = 20;
 
-/// Invalid calls (a stale handle, or a draw outside a pass) skip the command and are logged.
-///
-/// Methods return nothing.
+/// Invalid calls skip the command. A draw outside a pass is logged. A stale handle or bad
+/// bindings fail the list: what is bound is let go, later binds and draws are skipped, and the
+/// submit returns the error.
 pub struct MetalCommandList {
     inner: Arc<Inner>,
     cmd: Option<CommandBuffer>,
@@ -50,6 +50,8 @@ pub struct MetalCommandList {
     pre: Option<CommandBuffer>,
     /// Timestamps written inside the open pass, taken when it ends.
     pass_samples: Vec<(QueryPoolHandle, u32)>,
+    /// The first command that could not be recorded.
+    error: Option<GpuError>,
 }
 
 // SAFETY: used only through `&mut self`, so one thread encodes at a time.
@@ -68,19 +70,30 @@ impl MetalCommandList {
             extent: (0, 0),
             pre: None,
             pass_samples: Vec::new(),
+            error: None,
         }
     }
 
-    pub(crate) fn finish(mut self) -> CommandBuffer {
+    /// The buffer to commit, and the error the submit returns after it runs.
+    pub(crate) fn finish(mut self) -> (CommandBuffer, Option<GpuError>) {
         self.end_encoder();
         // committed first, so the queue runs it before the list
         if let Some(pre) = self.pre.take() {
             self.inner.commit(&pre);
         }
-        match self.cmd.take() {
+        let cmd = match self.cmd.take() {
             Some(cmd) => cmd,
             None => self.inner.command_buffer(),
-        }
+        };
+        (cmd, self.error.take())
+    }
+
+    /// Keeps the first error and lets go of what is bound, so nothing draws with stale state.
+    fn fail(&mut self, error: GpuError) {
+        self.error.get_or_insert(error);
+        self.pipeline = None;
+        self.index = None;
+        self.binding_valid = false;
     }
 
     fn end_encoder(&mut self) {
@@ -106,30 +119,71 @@ impl MetalCommandList {
     }
 
     /// Storage buffers of a draw, one slot each from `GRAPHICS_BUFFER_INDEX` for both stages.
-    /// False when a draw has more than Metal takes or names a buffer that is gone.
-    fn bind_buffers(&self, enc: &RenderCommandEncoderRef, slots: &[u32]) -> bool {
+    /// Fails when a draw has more than Metal takes or names a buffer that is gone.
+    fn bind_buffers(&self, enc: &RenderCommandEncoderRef, slots: &[u32]) -> Result<(), GpuError> {
         if slots.is_empty() {
-            return true;
+            return Ok(());
         }
         if slots.len() > MAX_GRAPHICS_BUFFERS {
-            log::error!(
-                "[zengpu-metal] {} storage buffers, a draw takes {MAX_GRAPHICS_BUFFERS}; draw skipped",
+            return Err(GpuError::Unsupported(format!(
+                "metal: {} storage buffers, a draw takes {MAX_GRAPHICS_BUFFERS}",
                 slots.len()
-            );
-            return false;
+            )));
         }
-        let Ok(table) = self.inner.buffers.lock() else {
-            return false;
-        };
+        let table = self.inner.buffers.lock().map_err(|_| poisoned())?;
         for (at, &slot) in (GRAPHICS_BUFFER_INDEX..).zip(slots) {
             let Some(buffer) = table.get_by_slot_index(slot) else {
-                log::error!("[zengpu-metal] stale storage buffer {slot}; draw skipped");
-                return false;
+                return Err(GpuError::Dispatch(format!(
+                    "metal: stale storage buffer {slot}"
+                )));
             };
             enc.set_vertex_buffer(at, Some(&buffer.buf), 0);
             enc.set_fragment_buffer(at, Some(&buffer.buf), 0);
         }
-        true
+        Ok(())
+    }
+
+    /// The tier 1 texture table of a draw, when its pipeline reads one.
+    fn bind_textures(&self, enc: &RenderCommandEncoderRef, slots: &[u32]) -> Result<(), GpuError> {
+        let Ok(table) = self.inner.table.lock() else {
+            return Ok(());
+        };
+        if !table.tier1 || !self.pipeline.as_ref().is_some_and(|p| p.texture_table) {
+            return Ok(());
+        }
+        let (buffer, ids, resident) = table.snapshot(&self.inner.device, slots)?;
+        enc.set_vertex_buffer(TEXTURE_BUFFER_INDEX, Some(&buffer), 0);
+        enc.set_fragment_buffer(TEXTURE_BUFFER_INDEX, Some(&buffer), 0);
+        let bytes = size_of_val(&ids) as u64;
+        let ptr = ids.as_ptr().cast();
+        enc.set_vertex_bytes(TEXTURE_IDS_BUFFER_INDEX, bytes, ptr);
+        enc.set_fragment_bytes(TEXTURE_IDS_BUFFER_INDEX, bytes, ptr);
+        for texture in &resident {
+            enc.use_resource_at(
+                texture,
+                MTLResourceUsage::Read,
+                metal::MTLRenderStages::Vertex | metal::MTLRenderStages::Fragment,
+            );
+        }
+        Ok(())
+    }
+
+    /// The Metal buffer behind a handle. `None` and the list failed if it is stale, or after an
+    /// earlier failure.
+    fn buffer(&mut self, what: &str, handle: BufferHandle) -> Option<Buffer> {
+        if self.error.is_some() {
+            return None;
+        }
+        let found = self
+            .inner
+            .buffers
+            .lock()
+            .ok()
+            .and_then(|b| b.get(handle).map(|b| b.buf.clone()));
+        if found.is_none() {
+            self.fail(GpuError::Dispatch(format!("metal: {what}: stale buffer")));
+        }
+        found
     }
 
     /// Arguments of a count driven draw, clamped to the count in a pass before this list. `None`
@@ -148,20 +202,21 @@ impl MetalCommandList {
             log::error!("[zengpu-metal] {what} without a pipeline in a pass; skipped");
             return None;
         }
-        let (args, count) = {
+        let found = {
             let buffers = self.inner.buffers.lock().ok()?;
             match (buffers.get(args), buffers.get(count)) {
-                (Some(a), Some(c)) => {
-                    if let Err(why) = clamp.check(a.size, c.size) {
-                        log::error!("[zengpu-metal] {what}: {why}; skipped");
-                        return None;
-                    }
-                    (a.buf.clone(), c.buf.clone())
-                }
-                _ => {
-                    log::error!("[zengpu-metal] {what}: stale buffer; skipped");
-                    return None;
-                }
+                (Some(a), Some(c)) => clamp
+                    .check(a.size, c.size)
+                    .map(|()| (a.buf.clone(), c.buf.clone()))
+                    .map_err(|why| GpuError::Dispatch(format!("metal: {what}: {why}"))),
+                _ => Err(GpuError::Dispatch(format!("metal: {what}: stale buffer"))),
+            }
+        };
+        let (args, count) = match found {
+            Ok(found) => found,
+            Err(error) => {
+                self.fail(error);
+                return None;
             }
         };
         let pipeline = count::pipeline(&self.inner.count_clamp, &self.inner.device)?;
@@ -179,11 +234,17 @@ impl MetalCommandList {
             return;
         };
         let Some(p) = pools.get_mut(pool) else {
-            log::error!("[zengpu-metal] write_timestamp: stale query pool; skipped");
+            drop(pools);
+            self.fail(GpuError::Dispatch(
+                "metal: write_timestamp: stale query pool".into(),
+            ));
             return;
         };
         let Some(writer) = p.writers.get_mut(index as usize) else {
-            log::error!("[zengpu-metal] write_timestamp: {index} past the pool; skipped");
+            drop(pools);
+            self.fail(GpuError::Dispatch(format!(
+                "metal: write_timestamp: {index} past the pool"
+            )));
             return;
         };
         *writer = Some(cmd.clone());
@@ -362,6 +423,9 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle) {
+        if self.error.is_some() {
+            return;
+        }
         let found = self
             .inner
             .pipelines
@@ -372,7 +436,9 @@ impl RenderCommands for MetalCommandList {
                 _ => None,
             });
         let Some(p) = found else {
-            log::error!("[zengpu-metal] set_pipeline: not a graphics pipeline; skipped");
+            self.fail(GpuError::Dispatch(
+                "metal: set_pipeline: stale or not a graphics pipeline".into(),
+            ));
             return;
         };
         let Some(enc) = self.encoder("set_pipeline") else {
@@ -421,39 +487,19 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn bind(&mut self, bindings: Bindings<'_>) {
+        if self.error.is_some() {
+            return;
+        }
         self.binding_valid = true;
         let Some(enc) = self.encoder("bind") else {
             return;
         };
-        if let Ok(table) = self.inner.table.lock()
-            && table.tier1
-            && self.pipeline.as_ref().is_some_and(|p| p.texture_table)
-        {
-            match table.snapshot(&self.inner.device, bindings.textures) {
-                Ok((buffer, ids, resident)) => {
-                    enc.set_vertex_buffer(TEXTURE_BUFFER_INDEX, Some(&buffer), 0);
-                    enc.set_fragment_buffer(TEXTURE_BUFFER_INDEX, Some(&buffer), 0);
-                    let bytes = size_of_val(&ids) as u64;
-                    let ptr = ids.as_ptr().cast();
-                    enc.set_vertex_bytes(TEXTURE_IDS_BUFFER_INDEX, bytes, ptr);
-                    enc.set_fragment_bytes(TEXTURE_IDS_BUFFER_INDEX, bytes, ptr);
-                    for texture in &resident {
-                        enc.use_resource_at(
-                            texture,
-                            MTLResourceUsage::Read,
-                            metal::MTLRenderStages::Vertex | metal::MTLRenderStages::Fragment,
-                        );
-                    }
-                }
-                Err(error) => {
-                    log::error!("[zengpu-metal] {error}; draw skipped");
-                    self.binding_valid = false;
-                    return;
-                }
-            }
+        if let Err(error) = self.bind_textures(enc, bindings.textures) {
+            self.fail(error);
+            return;
         }
-        if !self.bind_buffers(enc, bindings.buffers) {
-            self.binding_valid = false;
+        if let Err(error) = self.bind_buffers(enc, bindings.buffers) {
+            self.fail(error);
             return;
         }
         let mut pc = [0u8; PUSH_BYTES];
@@ -483,14 +529,7 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle, offset: u64) {
-        let buf = self
-            .inner
-            .buffers
-            .lock()
-            .ok()
-            .and_then(|b| b.get(buffer).map(|b| b.buf.clone()));
-        let Some(buf) = buf else {
-            log::error!("[zengpu-metal] set_vertex_buffer: stale buffer; skipped");
+        let Some(buf) = self.buffer("set_vertex_buffer", buffer) else {
             return;
         };
         let Some(enc) = self.encoder("set_vertex_buffer") else {
@@ -501,14 +540,8 @@ impl RenderCommands for MetalCommandList {
 
     fn set_index_buffer(&mut self, buffer: BufferHandle, offset: u64, format: IndexFormat) {
         self.index = self
-            .inner
-            .buffers
-            .lock()
-            .ok()
-            .and_then(|b| b.get(buffer).map(|b| (b.buf.clone(), offset, format)));
-        if self.index.is_none() {
-            log::error!("[zengpu-metal] set_index_buffer: stale buffer");
-        }
+            .buffer("set_index_buffer", buffer)
+            .map(|buf| (buf, offset, format));
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
@@ -578,13 +611,9 @@ impl RenderCommands for MetalCommandList {
             log::error!("[zengpu-metal] draw_indirect without a pipeline; skipped");
             return;
         };
-        let buf = self
-            .inner
-            .buffers
-            .lock()
-            .ok()
-            .and_then(|b| b.get(buffer).map(|b| b.buf.clone()));
-        let Some(buf) = buf else { return };
+        let Some(buf) = self.buffer("draw_indirect", buffer) else {
+            return;
+        };
         let Some(enc) = self.encoder("draw_indirect") else {
             return;
         };
@@ -615,13 +644,9 @@ impl RenderCommands for MetalCommandList {
             );
             return;
         };
-        let buf = self
-            .inner
-            .buffers
-            .lock()
-            .ok()
-            .and_then(|b| b.get(buffer).map(|b| b.buf.clone()));
-        let Some(buf) = buf else { return };
+        let Some(buf) = self.buffer("draw_indexed_indirect", buffer) else {
+            return;
+        };
         let Some(enc) = self.encoder("draw_indexed_indirect") else {
             return;
         };
@@ -730,4 +755,8 @@ fn index_type(format: IndexFormat) -> MTLIndexType {
         IndexFormat::U16 => MTLIndexType::UInt16,
         IndexFormat::U32 => MTLIndexType::UInt32,
     }
+}
+
+fn poisoned() -> GpuError {
+    GpuError::Backend("metal: buffer table lock poisoned".into())
 }

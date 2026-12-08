@@ -438,10 +438,13 @@ impl MetalDevice {
 
     /// Commits without waiting. The queue runs work in order, so later commits and presents see
     /// it finished. The serial is for [`Self::wait_serial`].
+    ///
+    /// A command the list could not record is returned as the error, after what was recorded
+    /// before it is committed.
     pub fn submit_list(&self, list: super::command::MetalCommandList) -> Result<u64> {
-        let cmd = list.finish();
+        let (cmd, recorded) = list.finish();
         self.inner.commit(&cmd);
-        Ok(0)
+        recorded.map_or(Ok(0), Err)
     }
 
     /// Waits for the whole queue for now, never less than asked.
@@ -449,9 +452,11 @@ impl MetalDevice {
         self.wait_idle()
     }
 
+    /// Errors as [`Self::submit_list`].
     pub fn submit_and_wait(&self, list: super::command::MetalCommandList) -> Result<()> {
-        let cmd = list.finish();
-        self.inner.commit_and_wait(&cmd)
+        let (cmd, recorded) = list.finish();
+        self.inner.commit_and_wait(&cmd)?;
+        recorded.map_or(Ok(()), Err)
     }
 
     /// Puts `texture` at its own slot in the bindless table. Returns `None` for a stale handle or a
