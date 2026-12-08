@@ -115,6 +115,12 @@ impl GpuDevice for CpuDevice {
         Ok(buffer.data.len() as u64)
     }
 
+    fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
+        let buffers = self.buffers.lock().unwrap();
+        let buffer = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
+        Ok(buffer.usage)
+    }
+
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
         let mut buffers = self.buffers.lock().unwrap();
         if buffers.get(buffer).is_none() {

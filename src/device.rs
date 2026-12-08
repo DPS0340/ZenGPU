@@ -2,12 +2,12 @@ use core::any::Any;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 use zengpu_hal::{
-    BackendPreference, Bindings, BufferDesc, BufferHandle, ComputeCaps, ComputeOp,
+    BackendPreference, Bindings, BufferDesc, BufferHandle, BufferUsage, ComputeCaps, ComputeOp,
     ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Format, FormatCaps,
     GpuDevice, HalCapabilities, ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest,
     MemoryBudget, PipelineHandle, PipelineStats, ReadSubmission, Result, SamplerDesc,
     SamplerHandle, ShaderDesc, ShaderHandle, Submission, TextureDesc, TextureHandle, TextureRegion,
-    TextureWrite,
+    TextureUsage, TextureWrite,
 };
 
 impl Debug for Device {
@@ -79,6 +79,14 @@ impl Device {
 
     pub fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
         self.inner.buffer_size(buffer)
+    }
+
+    pub fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
+        self.inner.buffer_usage(buffer)
+    }
+
+    pub fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
+        self.inner.texture_usage(texture)
     }
 
     pub fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
@@ -317,6 +325,14 @@ impl GpuDevice for Device {
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
         self.inner.buffer_size(buffer)
+    }
+
+    fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
+        self.inner.buffer_usage(buffer)
+    }
+
+    fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
+        self.inner.texture_usage(texture)
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
