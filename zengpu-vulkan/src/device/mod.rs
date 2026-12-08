@@ -1987,6 +1987,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fence_released_during_a_wait_is_parked_until_it_ends() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let pool = &device.fence_pool;
+        let fence = pool.acquire().unwrap();
+        pool.begin_wait();
+        pool.release(fence);
+        assert_eq!(pool.parked_count(), 1);
+        pool.end_wait();
+        assert_eq!(pool.parked_count(), 0);
+        assert_eq!(pool.acquire().unwrap(), fence);
+        pool.release(fence);
+    }
+
     fn clear_pass(
         device: &VulkanDevice,
         target: TargetHandle,

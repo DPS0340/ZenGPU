@@ -3,6 +3,14 @@ use super::*;
 pub(super) struct FencePool {
     inner: Arc<VulkanDeviceInner>,
     free: Mutex<Vec<vk::Fence>>,
+    /// Lock order: `waits`, then `free`.
+    waits: Mutex<FenceWaits>,
+}
+
+#[derive(Default)]
+struct FenceWaits {
+    waiters: usize,
+    parked: Vec<vk::Fence>,
 }
 
 pub(super) struct VulkanSubmissionState {
@@ -394,6 +402,7 @@ impl FencePool {
         Self {
             inner,
             free: Mutex::new(Vec::new()),
+            waits: Mutex::new(FenceWaits::default()),
         }
     }
 
@@ -418,14 +427,40 @@ impl FencePool {
         }
     }
 
+    /// Parked while any waiter is registered, so a fence a waiter holds is never reset or reused.
     pub(super) fn release(&self, fence: vk::Fence) {
-        self.free.lock().unwrap().push(fence);
+        let mut waits = self.waits.lock().unwrap();
+        if waits.waiters > 0 {
+            waits.parked.push(fence);
+        } else {
+            self.free.lock().unwrap().push(fence);
+        }
+    }
+
+    /// Register before copying fences out from under the lock that guards their release.
+    pub(super) fn begin_wait(&self) {
+        self.waits.lock().unwrap().waiters += 1;
+    }
+
+    /// The last waiter out returns the parked fences.
+    pub(super) fn end_wait(&self) {
+        let mut waits = self.waits.lock().unwrap();
+        waits.waiters -= 1;
+        if waits.waiters == 0 {
+            self.free.lock().unwrap().append(&mut waits.parked);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn parked_count(&self) -> usize {
+        self.waits.lock().unwrap().parked.len()
     }
 }
 
 impl Drop for FencePool {
     fn drop(&mut self) {
         let mut free = self.free.lock().unwrap();
+        free.append(&mut self.waits.lock().unwrap().parked);
         for fence in free.drain(..) {
             unsafe {
                 self.inner.device.destroy_fence(fence, None);

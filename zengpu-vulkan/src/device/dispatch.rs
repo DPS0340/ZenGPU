@@ -117,22 +117,29 @@ impl VulkanDevice {
 
     /// Blocks until the list `submit_list` gave `serial` for, and all before it, are done.
     pub fn wait_serial(&self, serial: u64) -> Result<()> {
-        let fences: Vec<vk::Fence> = self
-            .in_flight
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|pending| pending.serial <= serial)
-            .map(|pending| pending.fence)
-            .collect();
-        if !fences.is_empty() {
+        // registered under the in-flight lock, so a reap that recycles one of these fences
+        // afterwards parks it until this wait is over
+        let fences: Vec<vk::Fence> = {
+            let pending = self.in_flight.lock().unwrap();
+            self.fence_pool.begin_wait();
+            pending
+                .iter()
+                .filter(|pending| pending.serial <= serial)
+                .map(|pending| pending.fence)
+                .collect()
+        };
+        let waited = if fences.is_empty() {
+            Ok(())
+        } else {
             unsafe {
                 self.inner
                     .device
                     .wait_for_fences(&fences, true, u64::MAX)
-                    .map_err(|e| map_vk_err("vkWaitForFences", e))?;
+                    .map_err(|e| map_vk_err("vkWaitForFences", e))
             }
-        }
+        };
+        self.fence_pool.end_wait();
+        waited?;
         self.reap_in_flight()
     }
 
