@@ -51,7 +51,7 @@ impl VulkanDevice {
     pub fn submit_list(&self, mut list: VulkanCommandList) -> Result<u64> {
         let recorded = list.take_error();
         self.reap_in_flight()?;
-        let cmd = list.cmd;
+        let cmd = list.take_cmd();
         let pool = Arc::clone(&list.pool);
         let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
             .map_err(|e| map_vk_err("vkEndCommandBuffer", e));
@@ -167,7 +167,7 @@ impl VulkanDevice {
     /// Blocks until the GPU finishes it. Errors as [`Self::submit_list`].
     pub fn submit_and_wait(&self, mut list: VulkanCommandList) -> Result<()> {
         let recorded = list.take_error();
-        let cmd = list.cmd;
+        let cmd = list.take_cmd();
         let pool = Arc::clone(&list.pool);
         let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
             .map_err(|e| map_vk_err("vkEndCommandBuffer", e));

@@ -122,6 +122,11 @@ impl CmdListPool {
     pub(crate) fn release(&self, cmd: vk::CommandBuffer) {
         self.free.lock().unwrap().push(cmd);
     }
+
+    #[cfg(test)]
+    pub(crate) fn pool_count(&self) -> usize {
+        self.pools.lock().unwrap().len()
+    }
 }
 
 impl Drop for CmdListPool {
@@ -130,6 +135,15 @@ impl Drop for CmdListPool {
             for pool in self.pools.get_mut().unwrap().drain(..) {
                 self.inner.device.destroy_command_pool(pool, None);
             }
+        }
+    }
+}
+
+impl Drop for VulkanCommandList {
+    fn drop(&mut self) {
+        // never submitted, so the GPU never saw it; acquire resets it
+        if !self.taken {
+            self.pool.release(self.cmd);
         }
     }
 }
@@ -181,9 +195,10 @@ const MAX_VERTEX_BUFFERS: usize = 8;
 /// Shares the device's slotmaps (`Arc<Mutex<...>>`) to resolve handles.
 pub struct VulkanCommandList {
     pub(crate) inner: Arc<VulkanDeviceInner>,
-    #[allow(dead_code)]
     pub(crate) pool: Arc<CmdListPool>,
     pub(crate) cmd: vk::CommandBuffer,
+    /// A submit took `cmd`; Drop returns it to the pool otherwise.
+    taken: bool,
     pub(crate) pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
     pub(crate) render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
     /// Whether each color target's texture holds texels. Don't lock while `render_targets` is held
@@ -369,6 +384,7 @@ impl VulkanCommandList {
             inner,
             pool,
             cmd,
+            taken: false,
             pipelines,
             render_targets,
             textures,
@@ -471,12 +487,10 @@ impl VulkanCommandList {
         self.cmd
     }
 
-    /// Returns the buffer to its pool once the GPU is done with it.
-    ///
-    /// `surface` does this after a fence wait.
-    #[allow(dead_code)]
-    pub(crate) fn release(&self) {
-        self.pool.release(self.cmd);
+    /// Hands the buffer to a submit, which then owns returning it to the pool.
+    pub(crate) fn take_cmd(&mut self) -> vk::CommandBuffer {
+        self.taken = true;
+        self.cmd
     }
 
     fn transition_color(&self, image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {

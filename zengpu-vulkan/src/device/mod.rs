@@ -2639,6 +2639,19 @@ mod tests {
         device.submit_and_wait(list).unwrap();
     }
 
+    /// A list dropped without a submit gives its buffer back, so no new command pool is made.
+    #[test]
+    fn dropped_lists_reuse_their_command_buffer() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        for _ in 0..8 {
+            drop(device.create_command_list().unwrap());
+        }
+        assert_eq!(device.cmd_list_pool.pool_count(), 1);
+    }
+
     fn storage_buffer(device: &VulkanDevice) -> BufferHandle {
         device
             .create_buffer(BufferDesc {

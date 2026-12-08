@@ -248,6 +248,7 @@ impl Surface for VulkanSurface {
         }
 
         // from here the frame is submitted or failed for good; either way not dropped
+        let cmd = list.take_cmd();
         self.outstanding.lock().unwrap().take();
         let recreated = self.swapchain.end_frame(&frame.state, cmd)?;
         self.pending_cmd.lock().unwrap()[current] = Some(cmd);
