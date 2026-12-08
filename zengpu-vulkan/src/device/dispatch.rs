@@ -46,8 +46,9 @@ impl VulkanDevice {
     /// work in order, so later submits and presents see it finished. Its command buffer and
     /// fence come back on a later `submit_list` or [`Self::wait_idle`].
     ///
-    /// A command the list could not record is returned as the error, after what was recorded
-    /// before it is submitted.
+    /// A command the list could not record, or a handle destroyed since, is returned as the
+    /// error, after what was recorded is submitted. Resources the list recorded against stay
+    /// alive until the work is done, even if destroyed before the submit.
     pub fn submit_list(&self, mut list: VulkanCommandList) -> Result<u64> {
         let recorded = list.take_error();
         let uses = list.used_buffers();
@@ -1207,6 +1208,7 @@ impl VulkanDevice {
             Arc::clone(&self.buffers),
             Arc::clone(&self.query_pools),
             self.bindless.set,
+            Arc::clone(&self.lifetime),
         ))
     }
 }

@@ -20,8 +20,8 @@ use zengpu_hal::{
 };
 
 use crate::device::{
-    VulkanBuffer, VulkanDeviceInner, VulkanPipeline, VulkanQueryPool, VulkanRenderTarget,
-    VulkanTexture, hal_texture_usage, push_constants, stale,
+    ListRef, VulkanBuffer, VulkanDeviceInner, VulkanLifetimeState, VulkanPipeline, VulkanQueryPool,
+    VulkanRenderTarget, VulkanTexture, hal_texture_usage, push_constants, stale,
 };
 
 pub(crate) const COLOR_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -145,6 +145,19 @@ impl Drop for VulkanCommandList {
         if !self.taken {
             self.pool.release(self.cmd);
         }
+        // after a submit has numbered the list, so held resources outlive its work
+        if !self.refs.is_empty() {
+            let mut lifetime = self.lifetime.lock().unwrap();
+            lifetime.release(self.refs.drain(), self.inner.serials.submitted());
+        }
+    }
+}
+
+/// Counts `key` against the device once per list. Call with the resource's table locked, so a
+/// destroy either sees the count or the list sees the stale handle.
+fn hold(lifetime: &Mutex<VulkanLifetimeState>, refs: &mut HashSet<ListRef>, key: ListRef) {
+    if refs.insert(key) {
+        lifetime.lock().unwrap().hold(key);
     }
 }
 
@@ -227,6 +240,10 @@ pub struct VulkanCommandList {
     checked_textures: HashSet<TextureHandle>,
     /// Buffer slots recorded commands read or write, marked busy at submit.
     used: HashSet<u32>,
+    lifetime: Arc<Mutex<VulkanLifetimeState>>,
+    /// Resources counted against the device: destroying one keeps its native object until this
+    /// list is dropped, which a submit does after queueing the work.
+    refs: HashSet<ListRef>,
 }
 
 /// A usage the handle at this position needs.
@@ -254,7 +271,17 @@ impl VulkanCommandList {
         }
         let pipelines = self.pipelines.lock().unwrap();
         let (layout, raw) = match pipelines.get(pipeline) {
-            Some(VulkanPipeline::Compute { layout, pipeline }) => (*layout, *pipeline),
+            Some(VulkanPipeline::Compute {
+                layout,
+                pipeline: raw,
+            }) => {
+                hold(
+                    &self.lifetime,
+                    &mut self.refs,
+                    ListRef::Pipeline(pipeline.index()),
+                );
+                (*layout, *raw)
+            }
             Some(VulkanPipeline::Graphics { .. }) => {
                 drop(pipelines);
                 self.fail(GpuError::Dispatch("graphics pipeline in a dispatch".into()));
@@ -275,7 +302,7 @@ impl VulkanCommandList {
                 return None;
             }
         };
-        self.used.extend(bindings.buffers);
+        self.use_bindings(bindings);
         unsafe {
             self.global_barrier(
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -366,6 +393,13 @@ impl VulkanCommandList {
             .get(handle)
             .map(|b| b.buffer)
             .ok_or_else(|| stale(handle, &buffers));
+        if found.is_ok() {
+            hold(
+                &self.lifetime,
+                &mut self.refs,
+                ListRef::Buffer(handle.index()),
+            );
+        }
         drop(buffers);
         if found.is_ok() {
             self.used.insert(handle.index());
@@ -385,6 +419,7 @@ impl VulkanCommandList {
         buffers: Arc<Mutex<SlotMap<marker::Buffer, VulkanBuffer>>>,
         query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
         bindless_set: vk::DescriptorSet,
+        lifetime: Arc<Mutex<VulkanLifetimeState>>,
     ) -> Self {
         Self {
             inner,
@@ -408,6 +443,19 @@ impl VulkanCommandList {
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
             used: HashSet::new(),
+            lifetime,
+            refs: HashSet::new(),
+        }
+    }
+
+    /// Counts the buffers and textures a bind names. Indices are not checked here.
+    fn use_bindings(&mut self, bindings: &Bindings<'_>) {
+        self.used.extend(bindings.buffers);
+        for &index in bindings.buffers {
+            hold(&self.lifetime, &mut self.refs, ListRef::Buffer(index));
+        }
+        for &index in bindings.textures.iter().chain(bindings.images) {
+            hold(&self.lifetime, &mut self.refs, ListRef::Texture(index));
         }
     }
 
@@ -768,6 +816,11 @@ impl RenderCommands for VulkanCommandList {
             self.fail(GpuError::Backend("stale query pool handle".into()));
             return;
         };
+        hold(
+            &self.lifetime,
+            &mut self.refs,
+            ListRef::QueryPool(pool.index()),
+        );
         if index >= query_pool.count {
             return;
         }
@@ -788,6 +841,11 @@ impl RenderCommands for VulkanCommandList {
             self.fail(GpuError::Backend("stale query pool handle".into()));
             return;
         };
+        hold(
+            &self.lifetime,
+            &mut self.refs,
+            ListRef::QueryPool(pool.index()),
+        );
         let Some(end) = first
             .checked_add(count)
             .filter(|end| *end <= query_pool.count)
@@ -844,7 +902,26 @@ impl RenderCommands for VulkanCommandList {
         if let Some((_, e)) = &depth_info {
             extent = *e;
         }
+        let backing: Vec<TextureHandle> = desc
+            .color
+            .iter()
+            .map(|att| att.target)
+            .chain(desc.depth.map(|d| d.target))
+            .filter_map(|target| targets.get(target)?.texture)
+            .collect();
         drop(targets);
+        if !backing.is_empty() {
+            let textures = self.textures.lock().unwrap();
+            for texture in backing {
+                if textures.get(texture).is_some() {
+                    hold(
+                        &self.lifetime,
+                        &mut self.refs,
+                        ListRef::Texture(texture.index()),
+                    );
+                }
+            }
+        }
 
         let rendering_info = vk::RenderingInfo {
             render_area: vk::Rect2D {
@@ -872,9 +949,16 @@ impl RenderCommands for VulkanCommandList {
         let (layout, vk_pipeline, push_bytes) = match pipelines.get(pipeline) {
             Some(VulkanPipeline::Graphics {
                 layout,
-                pipeline,
+                pipeline: raw,
                 push_bytes,
-            }) => (*layout, *pipeline, *push_bytes),
+            }) => {
+                hold(
+                    &self.lifetime,
+                    &mut self.refs,
+                    ListRef::Pipeline(pipeline.index()),
+                );
+                (*layout, *raw, *push_bytes)
+            }
             Some(VulkanPipeline::Compute { .. }) => {
                 drop(pipelines);
                 self.fail(GpuError::Dispatch(
@@ -969,7 +1053,7 @@ impl RenderCommands for VulkanCommandList {
             self.fail(GpuError::Dispatch("bind before set_pipeline".into()));
             return;
         };
-        self.used.extend(bindings.buffers);
+        self.use_bindings(&bindings);
 
         let mut pc = [0u8; 256];
         let mut len = 0usize;
@@ -1239,7 +1323,14 @@ impl RenderCommands for VulkanCommandList {
                     "dispatch_indirect args past the buffer".into(),
                 ))
             }
-            Some(b) => Ok(b.buffer),
+            Some(b) => {
+                hold(
+                    &self.lifetime,
+                    &mut self.refs,
+                    ListRef::Buffer(args.index()),
+                );
+                Ok(b.buffer)
+            }
             None => Err(stale(args, &buffers)),
         };
         drop(buffers);

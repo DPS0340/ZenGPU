@@ -502,12 +502,17 @@ impl GpuDevice for VulkanDevice {
         self.collect_garbage();
         let mut buffers = self.buffers.lock().unwrap();
         let mut lifetime = self.lifetime.lock().unwrap();
-        if !self.inner.serials.idle() {
+        let key = ListRef::Buffer(buffer.index());
+        if lifetime.is_open(key) || !self.inner.serials.idle() {
             if let Some(buf) = buffers.retire(buffer) {
-                lifetime.deferred.push((
-                    self.inner.serials.submitted(),
-                    DeferredVulkanResource::Buffer(buffer.index(), buf),
-                ));
+                let resource = DeferredVulkanResource::Buffer(buffer.index(), buf);
+                if lifetime.is_open(key) {
+                    lifetime.park(key, resource);
+                } else {
+                    lifetime
+                        .deferred
+                        .push((self.inner.serials.submitted(), resource));
+                }
             }
         } else if let Some(buf) = buffers.remove(buffer) {
             unsafe {
@@ -866,12 +871,17 @@ impl GpuDevice for VulkanDevice {
         let mut textures = self.textures.lock().unwrap();
         let mut bound_textures = self.bindless.bound_textures.lock().unwrap();
         let mut lifetime = self.lifetime.lock().unwrap();
-        let (removed, tex) = if !self.inner.serials.idle() {
+        let key = ListRef::Texture(texture.index());
+        let (removed, tex) = if lifetime.is_open(key) || !self.inner.serials.idle() {
             if let Some(tex) = textures.retire(texture) {
-                lifetime.deferred.push((
-                    self.inner.serials.submitted(),
-                    DeferredVulkanResource::Texture(texture.index(), tex),
-                ));
+                let resource = DeferredVulkanResource::Texture(texture.index(), tex);
+                if lifetime.is_open(key) {
+                    lifetime.park(key, resource);
+                } else {
+                    lifetime
+                        .deferred
+                        .push((self.inner.serials.submitted(), resource));
+                }
                 (true, None)
             } else {
                 (false, None)
@@ -1240,12 +1250,17 @@ impl GpuDevice for VulkanDevice {
         self.collect_garbage();
         let mut pipelines = self.pipelines.lock().unwrap();
         let mut lifetime = self.lifetime.lock().unwrap();
-        if !self.inner.serials.idle() {
+        let key = ListRef::Pipeline(pipeline.index());
+        if lifetime.is_open(key) || !self.inner.serials.idle() {
             if let Some(p) = pipelines.retire(pipeline) {
-                lifetime.deferred.push((
-                    self.inner.serials.submitted(),
-                    DeferredVulkanResource::Pipeline(pipeline.index(), p),
-                ));
+                let resource = DeferredVulkanResource::Pipeline(pipeline.index(), p);
+                if lifetime.is_open(key) {
+                    lifetime.park(key, resource);
+                } else {
+                    lifetime
+                        .deferred
+                        .push((self.inner.serials.submitted(), resource));
+                }
             }
         } else if let Some(p) = pipelines.remove(pipeline) {
             let (pipeline, layout) = p.handles();

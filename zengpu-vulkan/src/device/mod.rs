@@ -45,7 +45,7 @@ use bindless::*;
 use open::SHARED_QUEUES_ONLY;
 pub(crate) use open::{physical_device_limits, queue_family};
 use submission::*;
-pub(crate) use submission::VulkanLifetimeState;
+pub(crate) use submission::{ListRef, VulkanLifetimeState};
 
 use format::*;
 
@@ -2645,6 +2645,57 @@ mod tests {
         );
         let list = device.create_command_list().unwrap();
         device.submit_and_wait(list).unwrap();
+    }
+
+    /// A resource destroyed while a list holds it keeps its native object until the list is gone
+    /// and its work is done, whether the list was submitted or dropped.
+    #[test]
+    fn resources_destroyed_under_an_open_list_outlive_its_submit() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let make = || {
+            device
+                .create_buffer(BufferDesc {
+                    size: 16,
+                    usage: BufferUsage::VERTEX,
+                    memory: MemoryUsage::Upload,
+                })
+                .unwrap()
+        };
+        let (submitted, dropped) = (make(), make());
+        let pool = device.create_query_pool(2).unwrap();
+
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, submitted, 0);
+        list.write_timestamp(pool, 0);
+        device.destroy_buffer(submitted);
+        device.destroy_query_pool(pool);
+        {
+            let lifetime = device.lifetime.lock().unwrap();
+            assert_eq!(lifetime.held.len(), 2);
+            assert!(lifetime.deferred.is_empty());
+        }
+        // the native objects are valid, so the recorded work is safe to run
+        let serial = device.submit_list(list).unwrap();
+        {
+            let lifetime = device.lifetime.lock().unwrap();
+            assert!(lifetime.held.is_empty() && lifetime.open.is_empty());
+            assert_eq!(lifetime.deferred.len(), 2);
+        }
+        device.wait_serial(serial).unwrap();
+        device.wait_idle().unwrap();
+        assert!(device.lifetime.lock().unwrap().deferred.is_empty());
+
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, dropped, 0);
+        device.destroy_buffer(dropped);
+        assert_eq!(device.lifetime.lock().unwrap().held.len(), 1);
+        drop(list);
+        device.wait_idle().unwrap();
+        let lifetime = device.lifetime.lock().unwrap();
+        assert!(lifetime.held.is_empty() && lifetime.deferred.is_empty());
     }
 
     /// A buffer a submitted list binds stays busy until the list is waited on. A list dropped

@@ -387,11 +387,15 @@ impl GraphicsDevice for VulkanDevice {
 
     fn destroy_query_pool(&self, pool: QueryPoolHandle) {
         self.collect_garbage();
-        let Some(query_pool) = self.query_pools.lock().unwrap().remove(pool) else {
+        let mut query_pools = self.query_pools.lock().unwrap();
+        let Some(query_pool) = query_pools.remove(pool) else {
             return;
         };
         let mut lifetime = self.lifetime.lock().unwrap();
-        if self.inner.serials.idle() {
+        let key = ListRef::QueryPool(pool.index());
+        if lifetime.is_open(key) {
+            lifetime.park(key, DeferredVulkanResource::QueryPool(query_pool.pool));
+        } else if self.inner.serials.idle() {
             unsafe { self.inner.device.destroy_query_pool(query_pool.pool, None) };
         } else {
             lifetime.deferred.push((

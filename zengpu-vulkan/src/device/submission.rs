@@ -142,15 +142,66 @@ impl QueueSerials {
     }
 }
 
+/// A resource an open command list recorded against, by slot index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ListRef {
+    Buffer(u32),
+    Texture(u32),
+    Pipeline(u32),
+    QueryPool(u32),
+}
+
+/// Lock order: resource tables, then this. A list takes it while resolving a handle, so a
+/// destroy sees the reference or the list sees the stale handle.
 #[derive(Default)]
 pub(crate) struct VulkanLifetimeState {
     /// Destroyed while work pending: freed when that work finishes.
     pub(super) deferred: Vec<(u64, DeferredVulkanResource)>,
     /// Last submission per buffer (by bindless index).
     pub(super) buffer_use: HashMap<u32, u64>,
+    /// Open lists recording against each resource.
+    pub(super) open: HashMap<ListRef, u32>,
+    /// Destroyed while an open list references them: native object kept until the last list lets
+    /// go.
+    pub(super) held: Vec<(ListRef, DeferredVulkanResource)>,
 }
 
 impl VulkanLifetimeState {
+    /// One more open list references `key`.
+    pub(crate) fn hold(&mut self, key: ListRef) {
+        *self.open.entry(key).or_insert(0) += 1;
+    }
+
+    pub(super) fn is_open(&self, key: ListRef) -> bool {
+        self.open.contains_key(&key)
+    }
+
+    /// Keeps a destroyed resource's native object for the open lists that reference it.
+    pub(super) fn park(&mut self, key: ListRef, resource: DeferredVulkanResource) {
+        self.held.push((key, resource));
+    }
+
+    /// A list lets go of `keys`. Held resources nobody references anymore are freed by the next
+    /// garbage collection, once everything submitted so far is done.
+    pub(crate) fn release(&mut self, keys: impl IntoIterator<Item = ListRef>, submitted: u64) {
+        for key in keys {
+            let Some(count) = self.open.get_mut(&key) else {
+                continue;
+            };
+            *count -= 1;
+            if *count > 0 {
+                continue;
+            }
+            self.open.remove(&key);
+            let (free, keep): (Vec<_>, Vec<_>) = mem::take(&mut self.held)
+                .into_iter()
+                .partition(|(held, _)| *held == key);
+            self.held = keep;
+            self.deferred
+                .extend(free.into_iter().map(|(_, resource)| (submitted, resource)));
+        }
+    }
+
     pub(super) fn buffer_busy(&self, index: u32, completed: u64) -> bool {
         self.buffer_use
             .get(&index)
