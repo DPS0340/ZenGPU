@@ -24,7 +24,7 @@ use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
     ComputeOp, ComputePipelineDesc, DType, DeviceLimits, DispatchOp, Features, Format, FormatCaps,
-    GpuDevice, GpuError, GpuSubmission, HalCapabilities, IndirectDispatchOp, MathMode,
+    GpuDevice, GpuError, GpuSubmission, HalCapabilities, Handle, IndirectDispatchOp, MathMode,
     MemoryBudget, MmaShape, PipelineHandle, QueryPoolHandle, Reduction, Result, SamplerDesc,
     SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
     SubmissionStatus, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRegion,
@@ -166,6 +166,15 @@ unsafe impl Sync for Inner {}
 /// Locks the table. A poisoned lock is treated as a lost device.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| GpuError::DeviceLost)
+}
+
+/// The error for a handle `map` no longer holds: freed, or from another device.
+pub(crate) fn stale<K, V>(handle: Handle<K>, map: &SlotMap<K, V>) -> GpuError {
+    GpuError::InvalidUsage(UsageError::StaleHandle {
+        index: handle.index(),
+        expected_gen: handle.generation(),
+        actual_gen: map.generation_at(handle.index()).unwrap_or(u32::MAX),
+    })
 }
 
 impl Inner {
@@ -1262,6 +1271,20 @@ impl GpuDevice for MetalDevice {
             .get(buffer)
             .map(|buffer| buffer.size)
             .ok_or_else(|| GpuError::Backend("metal: invalid buffer handle".into()))
+    }
+
+    fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
+        let buffers = lock(&self.inner.buffers)?;
+        let buffer = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
+        Ok(buffer.usage)
+    }
+
+    fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
+        let textures = lock(&self.inner.textures)?;
+        let texture = textures
+            .get(texture)
+            .ok_or_else(|| stale(texture, &textures))?;
+        Ok(texture.desc.usage)
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {

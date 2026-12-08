@@ -1,5 +1,6 @@
 //! Render command recording straight into an `MTLCommandBuffer`.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{size_of_val, take};
 use std::ops::Range;
@@ -13,13 +14,14 @@ use metal::{
 use objc::rc::autoreleasepool;
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
-    Bindings, BufferHandle, GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle,
-    RenderCommands, RenderPassDesc, Scalar, TargetHandle, ViewportScissor,
+    Bindings, BufferHandle, BufferUsage, CheckedBindings, GpuError, IndexFormat, LoadOp,
+    PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc, Scalar, TargetHandle,
+    TextureHandle, TextureUsage, UsageError, ViewportScissor,
 };
 
 use super::convert;
 use super::count::{self, Clamp, DRAW_WORDS, INDEXED_WORDS};
-use super::device::{Inner, MetalPipeline, RenderPipeline};
+use super::device::{Inner, MetalPipeline, RenderPipeline, lock, stale};
 use super::table::{
     DEPTH_TEXTURE_BUFFER_INDEX, GRAPHICS_BUFFER_INDEX, MAX_GRAPHICS_BUFFERS, PUSH_BUFFER_INDEX,
     TEXTURE_BUFFER_INDEX, TEXTURE_IDS_BUFFER_INDEX,
@@ -52,6 +54,21 @@ pub struct MetalCommandList {
     pass_samples: Vec<(QueryPoolHandle, u32)>,
     /// The first command that could not be recorded.
     error: Option<GpuError>,
+    /// Handles `bind_checked` took, checked again at submit.
+    checked_buffers: HashSet<BufferHandle>,
+    checked_textures: HashSet<TextureHandle>,
+}
+
+/// A usage the handle at this position needs.
+fn require(held: bool, resource: &'static str, needed: &'static str) -> Result<(), GpuError> {
+    if held {
+        Ok(())
+    } else {
+        Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+            resource,
+            needed,
+        }))
+    }
 }
 
 // SAFETY: used only through `&mut self`, so one thread encodes at a time.
@@ -71,11 +88,76 @@ impl MetalCommandList {
             pre: None,
             pass_samples: Vec::new(),
             error: None,
+            checked_buffers: HashSet::new(),
+            checked_textures: HashSet::new(),
         }
     }
 
-    /// The buffer to commit, and the error the submit returns after it runs.
+    /// Checks the handles of one `bind_checked`: live on this device, with the usage their
+    /// position needs.
+    fn check_bound(&self, bindings: &CheckedBindings) -> Result<(), GpuError> {
+        let buffers = lock(&self.inner.buffers)?;
+        for &handle in bindings.buffers() {
+            let buffer = buffers.get(handle).ok_or_else(|| stale(handle, &buffers))?;
+            require(
+                buffer.usage.contains(BufferUsage::STORAGE),
+                "bound buffer",
+                "STORAGE",
+            )?;
+        }
+        drop(buffers);
+        let textures = lock(&self.inner.textures)?;
+        for &handle in bindings.textures() {
+            let texture = textures
+                .get(handle)
+                .ok_or_else(|| stale(handle, &textures))?;
+            let usage = texture.desc.usage;
+            require(
+                usage.contains(TextureUsage::SAMPLED),
+                "bound texture",
+                "SAMPLED",
+            )?;
+        }
+        for &handle in bindings.images() {
+            let texture = textures
+                .get(handle)
+                .ok_or_else(|| stale(handle, &textures))?;
+            let usage = texture.desc.usage;
+            require(
+                usage.contains(TextureUsage::STORAGE),
+                "bound image",
+                "STORAGE",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every handle `bind_checked` took is still live.
+    fn recheck(&self) -> Result<(), GpuError> {
+        let buffers = lock(&self.inner.buffers)?;
+        for &handle in &self.checked_buffers {
+            if buffers.get(handle).is_none() {
+                return Err(stale(handle, &buffers));
+            }
+        }
+        drop(buffers);
+        let textures = lock(&self.inner.textures)?;
+        for &handle in &self.checked_textures {
+            if textures.get(handle).is_none() {
+                return Err(stale(handle, &textures));
+            }
+        }
+        Ok(())
+    }
+
+    /// The buffer to commit, and the error the submit returns after it runs. Handles from
+    /// `bind_checked` must still be live.
     pub(crate) fn finish(mut self) -> (CommandBuffer, Option<GpuError>) {
+        if self.error.is_none()
+            && let Err(error) = self.recheck()
+        {
+            self.error = Some(error);
+        }
         self.end_encoder();
         // committed first, so the queue runs it before the list
         if let Some(pre) = self.pre.take() {
@@ -484,6 +566,20 @@ impl RenderCommands for MetalCommandList {
             }
         };
         enc.set_scissor_rect(rect);
+    }
+
+    fn bind_checked(&mut self, bindings: &CheckedBindings) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.check_bound(bindings) {
+            self.fail(error);
+            return;
+        }
+        self.checked_buffers.extend(bindings.buffers());
+        self.checked_textures.extend(bindings.textures());
+        self.checked_textures.extend(bindings.images());
+        self.bind(bindings.unchecked());
     }
 
     fn bind(&mut self, bindings: Bindings<'_>) {

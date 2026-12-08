@@ -1966,6 +1966,64 @@ mod graphics_tests {
         assert!(pixels(&dev, tex, 4, 4).iter().all(|p| *p == BLACK));
     }
 
+    /// A handle gone before the bind, or between the bind and the submit, fails the submit.
+    #[test]
+    fn a_stale_checked_bind_fails_the_submit() {
+        use zengpu_hal::{CheckedBindings, GpuError, UsageError};
+
+        let Some(dev) = open() else { return };
+        let (_tex, target) = color_target(&dev, 4, 4);
+        let p = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
+        let storage = || {
+            dev.create_buffer(BufferDesc {
+                size: 16,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryUsage::Upload,
+            })
+            .expect("buffer")
+        };
+        let submit = |bindings: &CheckedBindings, after: &dyn Fn()| {
+            let mut cmd = dev.create_command_list().expect("list");
+            let mut color = [ColorAttachment {
+                target,
+                load: LoadOp::DontCare,
+                store: true,
+                sample_after: false,
+            }];
+            cmd.begin_render_pass(&pass(
+                target,
+                LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                None,
+                &mut color,
+            ));
+            cmd.set_pipeline(p);
+            cmd.set_viewport_scissor(viewport(4, 4));
+            cmd.bind_checked(bindings);
+            cmd.draw(0..3, 0..1);
+            cmd.end_render_pass();
+            after();
+            dev.submit_and_wait(cmd)
+        };
+        let stale = |r: Result<(), GpuError>| {
+            matches!(
+                r,
+                Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+            )
+        };
+
+        let buffer = storage();
+        submit(&CheckedBindings::new().buffer(buffer), &|| {}).expect("live handles");
+        dev.destroy_buffer(buffer);
+        assert!(stale(submit(
+            &CheckedBindings::new().buffer(buffer),
+            &|| {}
+        )));
+
+        let buffer = storage();
+        let bindings = CheckedBindings::new().buffer(buffer);
+        assert!(stale(submit(&bindings, &|| dev.destroy_buffer(buffer))));
+    }
+
     /// Texture picked by a push slot: the top-left texel lands at the top left.
     #[test]
     fn samples_the_texture_table_through_push_constants() {
