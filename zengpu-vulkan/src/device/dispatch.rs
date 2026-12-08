@@ -45,7 +45,11 @@ impl VulkanDevice {
     /// Submits without waiting and returns its serial for [`Self::wait_serial`]. The queue runs
     /// work in order, so later submits and presents see it finished. Its command buffer and
     /// fence come back on a later `submit_list` or [`Self::wait_idle`].
-    pub fn submit_list(&self, list: VulkanCommandList) -> Result<u64> {
+    ///
+    /// A command the list could not record is returned as the error, after what was recorded
+    /// before it is submitted.
+    pub fn submit_list(&self, mut list: VulkanCommandList) -> Result<u64> {
+        let recorded = list.take_error();
         self.reap_in_flight()?;
         let cmd = list.cmd;
         let pool = Arc::clone(&list.pool);
@@ -85,7 +89,7 @@ impl VulkanDevice {
                     serial,
                     pool,
                 });
-                Ok(serial)
+                recorded.map_or(Ok(serial), Err)
             }
             Err(error) => {
                 self.fence_pool.release(fence);
@@ -160,8 +164,9 @@ impl VulkanDevice {
         self.in_flight.lock().unwrap().len()
     }
 
-    /// Blocks until the GPU finishes it.
-    pub fn submit_and_wait(&self, list: VulkanCommandList) -> Result<()> {
+    /// Blocks until the GPU finishes it. Errors as [`Self::submit_list`].
+    pub fn submit_and_wait(&self, mut list: VulkanCommandList) -> Result<()> {
+        let recorded = list.take_error();
         let cmd = list.cmd;
         let pool = Arc::clone(&list.pool);
         let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
@@ -193,12 +198,15 @@ impl VulkanDevice {
             .map(|()| self.inner.serials.next())
         };
         match submitted {
-            Ok(serial) => self.finish_raw(RawSubmit {
-                cmd,
-                fence,
-                serial,
-                pool,
-            }),
+            Ok(serial) => {
+                self.finish_raw(RawSubmit {
+                    cmd,
+                    fence,
+                    serial,
+                    pool,
+                })?;
+                recorded.map_or(Ok(()), Err)
+            }
             Err(error) => {
                 self.fence_pool.release(fence);
                 pool.release(cmd);

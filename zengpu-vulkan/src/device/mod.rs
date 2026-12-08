@@ -19,7 +19,7 @@ use ash::{Device, ext, khr, vk};
 use zengpu_hal::{
     Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputeOp, ComputePipelineDesc,
     DeviceLimits, DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError,
-    GpuSubmission, GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, MemoryBudget,
+    GpuSubmission, GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget,
     MemoryUsage, PipelineHandle, PolygonMode, QueryPoolHandle, QueueTicket, Result, SamplerDesc,
     SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
     SubmissionStatus, SurfaceConfig, TargetHandle, TexDim, TextureDesc, TextureHandle,
@@ -1940,11 +1940,11 @@ pub(crate) fn physical_device_limits(
     }
 }
 
-fn stale(handle: BufferHandle, buffers: &SlotMap<marker::Buffer, VulkanBuffer>) -> GpuError {
+pub(crate) fn stale<K, V>(handle: Handle<K>, map: &SlotMap<K, V>) -> GpuError {
     GpuError::InvalidUsage(UsageError::StaleHandle {
         index: handle.index(),
         expected_gen: handle.generation(),
-        actual_gen: buffers.generation_at(handle.index()).unwrap_or(u32::MAX),
+        actual_gen: map.generation_at(handle.index()).unwrap_or(u32::MAX),
     })
 }
 
@@ -4045,6 +4045,36 @@ mod tests {
         dev.destroy_buffer(input);
         dev.destroy_pipeline(pipeline);
         dev.destroy_shader(shader);
+    }
+
+    /// A stale handle fails the submit and what follows it records nothing.
+    #[test]
+    fn a_stale_handle_fails_the_submit() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let buffer = device
+            .create_buffer(BufferDesc {
+                size: 16,
+                usage: BufferUsage::VERTEX,
+                memory: MemoryUsage::Upload,
+            })
+            .unwrap();
+        device.destroy_buffer(buffer);
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, buffer, 0);
+        list.draw(0..3, 0..1);
+        let submitted = device.submit_and_wait(list);
+        assert!(
+            matches!(
+                submitted,
+                Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+            ),
+            "{submitted:?}"
+        );
+        let list = device.create_command_list().unwrap();
+        device.submit_and_wait(list).unwrap();
     }
 
     #[test]

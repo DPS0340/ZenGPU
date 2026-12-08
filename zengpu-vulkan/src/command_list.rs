@@ -14,12 +14,12 @@ use ash::vk;
 use zengpu_hal::{
     Bindings, BufferHandle, BufferUsage, ColorAttachment, DepthAttachment, GpuError, IndexFormat,
     LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc, Result, Scalar,
-    SlotMap, TargetHandle, ViewportScissor, marker,
+    SlotMap, TargetHandle, UsageError, ViewportScissor, marker,
 };
 
 use crate::device::{
     VulkanBuffer, VulkanDeviceInner, VulkanPipeline, VulkanQueryPool, VulkanRenderTarget,
-    VulkanTexture, push_constants,
+    VulkanTexture, push_constants, stale,
 };
 
 pub(crate) const COLOR_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -202,23 +202,45 @@ pub struct VulkanCommandList {
     pending_shader_read: [Option<TargetHandle>; MAX_COLOR_ATTACHMENTS],
     /// A depth texture drawn in this pass, moved to its sampled layout in `end_render_pass`.
     pending_depth_read: Option<TargetHandle>,
+    /// The first command that could not be recorded. Later binds, draws and dispatches are
+    /// skipped and the submit returns it.
+    error: Option<GpuError>,
 }
 
 impl VulkanCommandList {
-    /// Waits for earlier work, binds a compute pipeline and its push constants. `None` for a
-    /// stale or graphics pipeline, or bindings past the push constant room.
+    /// Waits for earlier work, binds a compute pipeline and its push constants. `None` and the
+    /// list failed for a stale or graphics pipeline, or bindings past the push constant room.
     fn compute_setup(
         &mut self,
         pipeline: PipelineHandle,
         bindings: &Bindings<'_>,
     ) -> Option<vk::PipelineLayout> {
-        let pipelines = self.pipelines.lock().unwrap();
-        let Some(VulkanPipeline::Compute { layout, pipeline }) = pipelines.get(pipeline) else {
+        if self.error.is_some() {
             return None;
+        }
+        let pipelines = self.pipelines.lock().unwrap();
+        let (layout, raw) = match pipelines.get(pipeline) {
+            Some(VulkanPipeline::Compute { layout, pipeline }) => (*layout, *pipeline),
+            Some(VulkanPipeline::Graphics { .. }) => {
+                drop(pipelines);
+                self.fail(GpuError::Dispatch("graphics pipeline in a dispatch".into()));
+                return None;
+            }
+            None => {
+                let error = stale(pipeline, &pipelines);
+                drop(pipelines);
+                self.fail(error);
+                return None;
+            }
         };
-        let (layout, raw) = (*layout, *pipeline);
         drop(pipelines);
-        let (pc, pc_len) = push_constants(bindings).ok()?;
+        let (pc, pc_len) = match push_constants(bindings) {
+            Ok(pc) => pc,
+            Err(error) => {
+                self.fail(error);
+                return None;
+            }
+        };
         unsafe {
             self.global_barrier(
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -298,10 +320,19 @@ impl VulkanCommandList {
         }
     }
 
-    /// The vulkan buffers behind two handles, `None` if either is stale.
-    fn two_buffers(&self, a: BufferHandle, b: BufferHandle) -> Option<(vk::Buffer, vk::Buffer)> {
+    /// The vulkan buffer behind a handle. `None` and the list failed if it is stale, or after an
+    /// earlier failure.
+    fn buffer(&mut self, handle: BufferHandle) -> Option<vk::Buffer> {
+        if self.error.is_some() {
+            return None;
+        }
         let buffers = self.buffers.lock().unwrap();
-        Some((buffers.get(a)?.buffer, buffers.get(b)?.buffer))
+        let found = buffers
+            .get(handle)
+            .map(|b| b.buffer)
+            .ok_or_else(|| stale(handle, &buffers));
+        drop(buffers);
+        found.map_err(|error| self.fail(error)).ok()
     }
 
     /// `cmd` must already be recording.
@@ -334,7 +365,23 @@ impl VulkanCommandList {
             current_index_buffer: None,
             pending_shader_read: [None; MAX_COLOR_ATTACHMENTS],
             pending_depth_read: None,
+            error: None,
         }
+    }
+
+    /// Keeps the first error and lets go of what is bound, so nothing draws with stale state.
+    fn fail(&mut self, error: GpuError) {
+        self.error.get_or_insert(error);
+        self.current_pipeline = None;
+        self.current_layout = None;
+        self.current_push_bytes = 0;
+        self.current_vertex_buffers = [None; MAX_VERTEX_BUFFERS];
+        self.current_index_buffer = None;
+    }
+
+    /// The error a submit returns after running what was recorded before it.
+    pub(crate) fn take_error(&mut self) -> Option<GpuError> {
+        self.error.take()
     }
 
     /// The raw command buffer, for `surface` to end and submit.
@@ -609,6 +656,8 @@ impl RenderCommands for VulkanCommandList {
     fn write_timestamp(&mut self, pool: QueryPoolHandle, index: u32) {
         let query_pools = self.query_pools.lock().unwrap();
         let Some(query_pool) = query_pools.get(pool) else {
+            drop(query_pools);
+            self.fail(GpuError::Backend("stale query pool handle".into()));
             return;
         };
         if index >= query_pool.count {
@@ -627,6 +676,8 @@ impl RenderCommands for VulkanCommandList {
     fn reset_queries(&mut self, pool: QueryPoolHandle, first: u32, count: u32) {
         let query_pools = self.query_pools.lock().unwrap();
         let Some(query_pool) = query_pools.get(pool) else {
+            drop(query_pools);
+            self.fail(GpuError::Backend("stale query pool handle".into()));
             return;
         };
         let Some(end) = first
@@ -706,19 +757,30 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle) {
-        if self.current_pipeline == Some(pipeline) {
+        if self.error.is_some() || self.current_pipeline == Some(pipeline) {
             return;
         }
         let pipelines = self.pipelines.lock().unwrap();
-        let Some(VulkanPipeline::Graphics {
-            layout,
-            pipeline: vk_pipeline,
-            push_bytes,
-        }) = pipelines.get(pipeline)
-        else {
-            return;
+        let (layout, vk_pipeline, push_bytes) = match pipelines.get(pipeline) {
+            Some(VulkanPipeline::Graphics {
+                layout,
+                pipeline,
+                push_bytes,
+            }) => (*layout, *pipeline, *push_bytes),
+            Some(VulkanPipeline::Compute { .. }) => {
+                drop(pipelines);
+                self.fail(GpuError::Dispatch(
+                    "compute pipeline in set_pipeline".into(),
+                ));
+                return;
+            }
+            None => {
+                let error = stale(pipeline, &pipelines);
+                drop(pipelines);
+                self.fail(error);
+                return;
+            }
         };
-        let (layout, vk_pipeline, push_bytes) = (*layout, *vk_pipeline, *push_bytes);
         drop(pipelines);
         unsafe {
             self.inner.device.cmd_bind_pipeline(
@@ -778,7 +840,11 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn bind(&mut self, bindings: Bindings<'_>) {
+        if self.error.is_some() {
+            return;
+        }
         let Some(layout) = self.current_layout else {
+            self.fail(GpuError::Dispatch("bind before set_pipeline".into()));
             return;
         };
 
@@ -824,12 +890,9 @@ impl RenderCommands for VulkanCommandList {
         if self.current_vertex_buffers.get(slot as usize) == Some(&Some((buffer, offset))) {
             return;
         }
-        let buffers = self.buffers.lock().unwrap();
-        let Some(buf) = buffers.get(buffer) else {
+        let Some(vk_buf) = self.buffer(buffer) else {
             return;
         };
-        let vk_buf = buf.buffer;
-        drop(buffers);
         unsafe {
             self.inner
                 .device
@@ -844,12 +907,9 @@ impl RenderCommands for VulkanCommandList {
         if self.current_index_buffer == Some((buffer, offset, format)) {
             return;
         }
-        let buffers = self.buffers.lock().unwrap();
-        let Some(buf) = buffers.get(buffer) else {
+        let Some(vk_buf) = self.buffer(buffer) else {
             return;
         };
-        let vk_buf = buf.buffer;
-        drop(buffers);
         let kind = match format {
             IndexFormat::U16 => vk::IndexType::UINT16,
             IndexFormat::U32 => vk::IndexType::UINT32,
@@ -863,6 +923,9 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        if self.error.is_some() {
+            return;
+        }
         unsafe {
             self.inner.device.cmd_draw(
                 self.cmd,
@@ -875,6 +938,9 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if self.error.is_some() {
+            return;
+        }
         unsafe {
             self.inner.device.cmd_draw_indexed(
                 self.cmd,
@@ -888,12 +954,9 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw_indirect(&mut self, buffer: BufferHandle, offset: u64, draw_count: u32, stride: u32) {
-        let buffers = self.buffers.lock().unwrap();
-        let Some(buf) = buffers.get(buffer) else {
+        let Some(vk_buf) = self.buffer(buffer) else {
             return;
         };
-        let vk_buf = buf.buffer;
-        drop(buffers);
         let stride = if stride == 0 {
             mem::size_of::<vk::DrawIndirectCommand>() as u32
         } else {
@@ -923,12 +986,9 @@ impl RenderCommands for VulkanCommandList {
         draw_count: u32,
         stride: u32,
     ) {
-        let buffers = self.buffers.lock().unwrap();
-        let Some(buf) = buffers.get(buffer) else {
+        let Some(vk_buf) = self.buffer(buffer) else {
             return;
         };
-        let vk_buf = buf.buffer;
-        drop(buffers);
         let stride = if stride == 0 {
             mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32
         } else {
@@ -959,10 +1019,10 @@ impl RenderCommands for VulkanCommandList {
         max_draws: u32,
         stride: u32,
     ) {
-        let Some(loader) = self.inner.draw_indirect_count.as_ref() else {
+        let (Some(draws), Some(counts)) = (self.buffer(buffer), self.buffer(count_buffer)) else {
             return;
         };
-        let Some((draws, counts)) = self.two_buffers(buffer, count_buffer) else {
+        let Some(loader) = self.inner.draw_indirect_count.as_ref() else {
             return;
         };
         let stride = if stride == 0 {
@@ -992,10 +1052,10 @@ impl RenderCommands for VulkanCommandList {
         max_draws: u32,
         stride: u32,
     ) {
-        let Some(loader) = self.inner.draw_indirect_count.as_ref() else {
+        let (Some(draws), Some(counts)) = (self.buffer(buffer), self.buffer(count_buffer)) else {
             return;
         };
-        let Some((draws, counts)) = self.two_buffers(buffer, count_buffer) else {
+        let Some(loader) = self.inner.draw_indirect_count.as_ref() else {
             return;
         };
         let stride = if stride == 0 {
@@ -1037,16 +1097,36 @@ impl RenderCommands for VulkanCommandList {
         args: BufferHandle,
         offset: u64,
     ) {
-        let buffers = self.buffers.lock().unwrap();
-        let Some(buffer) = buffers.get(args).filter(|buffer| {
-            buffer.usage.contains(BufferUsage::INDIRECT)
-                && offset.is_multiple_of(4)
-                && offset.checked_add(12).is_some_and(|end| end <= buffer.size)
-        }) else {
+        if self.error.is_some() {
             return;
+        }
+        let buffers = self.buffers.lock().unwrap();
+        let found = match buffers.get(args) {
+            Some(b) if !b.usage.contains(BufferUsage::INDIRECT) => {
+                Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+                    resource: "dispatch_indirect args",
+                    needed: "INDIRECT",
+                }))
+            }
+            Some(b)
+                if !offset.is_multiple_of(4)
+                    || offset.checked_add(12).is_none_or(|end| end > b.size) =>
+            {
+                Err(GpuError::Dispatch(
+                    "dispatch_indirect args past the buffer".into(),
+                ))
+            }
+            Some(b) => Ok(b.buffer),
+            None => Err(stale(args, &buffers)),
         };
-        let raw = buffer.buffer;
         drop(buffers);
+        let raw = match found {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         if self.compute_setup(pipeline, &bindings).is_some() {
             unsafe {
                 self.inner

@@ -226,7 +226,9 @@ impl Surface for VulkanSurface {
         }
     }
 
-    fn present(&self, frame: VulkanFrame, list: VulkanCommandList) -> Result<()> {
+    fn present(&self, frame: VulkanFrame, mut list: VulkanCommandList) -> Result<()> {
+        // the frame still goes out so its slot comes back, then the error is returned
+        let recorded = list.take_error();
         if self.inner.lost.load(Ordering::Acquire) {
             return Err(GpuError::DeviceLost);
         }
@@ -252,7 +254,7 @@ impl Surface for VulkanSurface {
         if recreated {
             self.rebuild_targets();
         }
-        Ok(())
+        recorded.map_or(Ok(()), Err)
     }
 }
 
