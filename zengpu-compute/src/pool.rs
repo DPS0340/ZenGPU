@@ -5,7 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::mem::take;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zengpu_hal::{
@@ -14,17 +15,71 @@ use zengpu_hal::{
 
 use crate::DeviceArray;
 
+/// Top bit: allocation was freed. Low bits: in-flight lease count.
+const FREED: u64 = 1 << 63;
+
 /// One pool allocation, shared by an array's clones. Freeing any of them ends it for all.
 #[derive(Debug, Clone)]
 pub(crate) struct Checkout {
     id: u64,
-    live: Arc<AtomicBool>,
+    state: Arc<AtomicU64>,
 }
 
 impl Checkout {
     pub(crate) fn is_live(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) & FREED == 0
     }
+
+    /// Takes a lease unless freed. Validation and lease are one step, so a free either
+    /// comes first (this fails) or sees the lease.
+    pub(crate) fn try_lease(&self) -> Option<Lease> {
+        let mut s = self.state.load(Ordering::Acquire);
+        loop {
+            if s & FREED != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                s,
+                s + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Lease(Arc::clone(&self.state))),
+                Err(now) => s = now,
+            }
+        }
+    }
+}
+
+/// Keeps a freed buffer out of the free list while GPU work may still use it.
+#[derive(Debug)]
+pub(crate) struct Lease(Arc<AtomicU64>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Leases one submission holds. Released once it completes, or when dropped.
+#[derive(Debug, Default)]
+pub(crate) struct Leases(Mutex<Vec<Lease>>);
+
+impl Leases {
+    pub(crate) fn new(leases: Vec<Lease>) -> Self {
+        Self(Mutex::new(leases))
+    }
+
+    pub(crate) fn release(&self) {
+        drop(take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())));
+    }
+}
+
+/// A freed allocation that a submission still holds a lease on.
+struct Retired {
+    state: Arc<AtomicU64>,
+    buffer: BufferHandle,
+    size: u64,
 }
 
 /// Pooled [`DeviceArray`] allocator. Freed buffers return to a free list keyed by size class.
@@ -49,6 +104,8 @@ pub struct BufferPoolStats {
 struct PoolState {
     free: HashMap<u64, Vec<BufferHandle>>,
     live: HashMap<u64, (BufferHandle, u64)>,
+    /// Freed but still leased; back in `free` once the lease count is zero.
+    retired: Vec<Retired>,
     live_bytes: u64,
     cached_bytes: u64,
     cached_buffers: usize,
@@ -56,6 +113,38 @@ struct PoolState {
 }
 
 impl PoolState {
+    /// Caches `buffer` if the limit allows. Otherwise hands it back to destroy.
+    fn cache(&mut self, buffer: BufferHandle, size: u64) -> Option<BufferHandle> {
+        match self
+            .cached_bytes
+            .checked_add(size)
+            .filter(|&total| total <= self.cache_limit)
+        {
+            Some(total) => {
+                self.free.entry(size).or_default().push(buffer);
+                self.cached_bytes = total;
+                self.cached_buffers += 1;
+                None
+            }
+            None => Some(buffer),
+        }
+    }
+
+    /// Moves retired buffers with no lease left into the cache. Returns those to destroy.
+    fn sweep(&mut self) -> Vec<(BufferHandle, u64)> {
+        let mut destroy = Vec::new();
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].state.load(Ordering::Acquire) & !FREED == 0 {
+                let r = self.retired.swap_remove(i);
+                destroy.extend(self.cache(r.buffer, r.size).map(|b| (b, r.size)));
+            } else {
+                i += 1;
+            }
+        }
+        destroy
+    }
+
     fn trim(&mut self, keep: u64) -> Vec<(BufferHandle, u64)> {
         self.free.retain(|_, list| !list.is_empty());
         let mut removed = Vec::new();
@@ -113,7 +202,9 @@ impl BufferPool {
         let removed = {
             let mut state = self.state.lock().unwrap();
             state.cache_limit = max_cached_bytes;
-            state.trim(max_cached_bytes)
+            let mut removed = state.sweep();
+            removed.extend(state.trim(max_cached_bytes));
+            removed
         };
         self.destroy_unused(removed)
     }
@@ -122,7 +213,12 @@ impl BufferPool {
     /// the configured limit. Destruction happens outside the pool lock; backend
     /// resource lifetime rules still apply to work already in flight.
     pub fn trim_unused(&self, keep: u64) -> u64 {
-        let removed = self.state.lock().unwrap().trim(keep);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let mut removed = state.sweep();
+            removed.extend(state.trim(keep));
+            removed
+        };
         self.destroy_unused(removed)
     }
 
@@ -155,15 +251,17 @@ impl BufferPool {
                 UsageError::BindingMismatch("pool allocation identities exhausted".into())
             })?;
 
-        let buffer = {
+        let (buffer, swept) = {
             let mut state = self.state.lock().unwrap();
+            let swept = state.sweep();
             let reused = state.free.get_mut(&allocation_size).and_then(Vec::pop);
             if reused.is_some() {
                 state.cached_bytes -= allocation_size;
                 state.cached_buffers -= 1;
             }
-            reused
+            (reused, swept)
         };
+        self.destroy_unused(swept);
         let buffer = match buffer {
             Some(b) => b,
             None => self.device.create_buffer(BufferDesc {
@@ -184,7 +282,7 @@ impl BufferPool {
         let mut array = DeviceArray::with_allocation_size(buffer, shape, dtype, allocation_size);
         array.pool_allocation = Some(Checkout {
             id: identity,
-            live: Arc::new(AtomicBool::new(true)),
+            state: Arc::new(AtomicU64::new(0)),
         });
         Ok(array)
     }
@@ -219,21 +317,21 @@ impl BufferPool {
             .into());
         };
         state.live.remove(&checkout.id);
-        checkout.live.store(false, Ordering::Release);
         state.live_bytes -= size;
-        let keep = state
-            .cached_bytes
-            .checked_add(size)
-            .filter(|&total| total <= state.cache_limit);
-        if let Some(total) = keep {
-            state.free.entry(size).or_default().push(buffer);
-            state.cached_bytes = total;
-            state.cached_buffers += 1;
+        // no new lease after this; an old one keeps the buffer retired
+        let leased = checkout.state.fetch_or(FREED, Ordering::AcqRel) != 0;
+        let mut destroy = state.sweep();
+        if leased {
+            state.retired.push(Retired {
+                state: checkout.state,
+                buffer,
+                size,
+            });
+        } else {
+            destroy.extend(state.cache(buffer, size).map(|b| (b, size)));
         }
         drop(state);
-        if keep.is_none() {
-            self.device.destroy_buffer(buffer);
-        }
+        self.destroy_unused(destroy);
         Ok(())
     }
 }
@@ -271,12 +369,95 @@ impl Drop for BufferPool {
                 self.device.destroy_buffer(buffer);
             }
         }
+        for retired in state.retired.drain(..) {
+            self.device.destroy_buffer(retired.buffer);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_len, size_class};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use zengpu_cpu::CpuDevice;
+    use zengpu_hal::DType;
+
+    use super::{BufferPool, checked_len, size_class};
+    use crate::OpList;
+
+    fn pool() -> BufferPool {
+        BufferPool::new(Arc::new(CpuDevice::new()))
+    }
+
+    #[test]
+    fn leased_free_is_not_reused_until_lease_drops() {
+        let pool = pool();
+        let a = pool.alloc(vec![8], DType::F32).unwrap();
+        let buffer = a.buffer;
+        let lease = a.pool_allocation.as_ref().unwrap().try_lease().unwrap();
+        pool.try_free(a).unwrap();
+        assert_eq!(pool.stats().cached_buffers, 0);
+
+        let b = pool.alloc(vec![8], DType::F32).unwrap();
+        assert_ne!(b.buffer, buffer);
+        pool.free(b);
+
+        drop(lease);
+        // swept in ahead of b's cached buffer, so it pops first
+        let c = pool.alloc(vec![8], DType::F32).unwrap();
+        assert_eq!(c.buffer, buffer);
+    }
+
+    #[test]
+    fn freed_allocation_cannot_be_leased() {
+        let pool = pool();
+        let a = pool.alloc(vec![8], DType::F32).unwrap();
+        let checkout = a.pool_allocation.clone().unwrap();
+        pool.free(a);
+        assert!(checkout.try_lease().is_none());
+    }
+
+    #[test]
+    fn unleased_free_is_reused_at_once() {
+        let pool = pool();
+        let a = pool.alloc(vec![8], DType::F32).unwrap();
+        let buffer = a.buffer;
+        pool.free(a);
+        assert_eq!(pool.alloc(vec![8], DType::F32).unwrap().buffer, buffer);
+    }
+
+    #[test]
+    fn submit_rejects_array_freed_before_it() {
+        let pool = pool();
+        let mut ops = OpList::new(&pool);
+        let a = pool.alloc(vec![8], DType::F32).unwrap();
+        ops.validate_array(&a).unwrap();
+        let stale = a.clone();
+        pool.free(a);
+        assert!(ops.submit(pool.device(), 1).is_err());
+        assert!(ops.run(pool.device()).is_err());
+        drop(stale);
+    }
+
+    #[test]
+    fn submitted_array_freed_early_stays_out_of_reuse_until_complete() {
+        let pool = pool();
+        let mut ops = OpList::new(&pool);
+        let a = pool.alloc(vec![8], DType::F32).unwrap();
+        let buffer = a.buffer;
+        ops.validate_array(&a).unwrap();
+        let submission = ops.submit(pool.device(), 1).unwrap();
+        pool.free(a);
+
+        let b = pool.alloc(vec![8], DType::F32).unwrap();
+        assert_ne!(b.buffer, buffer);
+
+        // wait observed completion, so the lease is gone
+        submission.wait(Duration::MAX).unwrap();
+        let c = pool.alloc(vec![8], DType::F32).unwrap();
+        assert_eq!(c.buffer, buffer);
+    }
 
     #[test]
     fn rejects_overflowing_shapes_and_strides() {

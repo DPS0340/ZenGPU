@@ -18,7 +18,7 @@ use zengpu_hal::{
     Scalar, Submission, SubmissionStatus, UsageError,
 };
 
-use crate::pool::Checkout;
+use crate::pool::{Checkout, Lease, Leases};
 use crate::{BufferPool, DeviceArray};
 
 /// One recorded launch, owning the args [`DispatchOp`] borrows.
@@ -44,11 +44,12 @@ pub struct OpList<'p> {
     temporaries: Vec<DeviceArray>,
     required_buffers: Vec<Required>,
     /// Submissions that may still use the scratch, waited for before it goes back to the pool.
-    pending: Mutex<Vec<Arc<Submission>>>,
+    /// Each holds the pool leases that keep its arrays out of reuse until it completes.
+    pending: Mutex<Vec<(Arc<Submission>, Arc<Leases>)>>,
 }
 
 /// The caller's handle to a submission the list also keeps.
-struct Shared(Arc<Submission>);
+struct Shared(Arc<Submission>, Arc<Leases>);
 
 impl GpuSubmission for Shared {
     fn cycle_id(&self) -> u64 {
@@ -56,11 +57,17 @@ impl GpuSubmission for Shared {
     }
 
     fn poll(&self) -> Result<SubmissionStatus> {
-        self.0.poll()
+        let status = self.0.poll()?;
+        if matches!(status, SubmissionStatus::Complete) {
+            self.1.release();
+        }
+        Ok(status)
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
-        self.0.wait(timeout)
+        self.0.wait(timeout)?;
+        self.1.release();
+        Ok(())
     }
 }
 
@@ -192,7 +199,7 @@ impl<'p> OpList<'p> {
     /// Run all launches as one batch and wait. The list keeps its launches and scratch, so it can
     /// run again.
     pub fn run(&self, device: &dyn GpuDevice) -> Result<()> {
-        self.check_device(device)?;
+        let _leases = self.validate_and_lease(device)?;
         if self.ops.is_empty() {
             return Ok(());
         }
@@ -200,30 +207,43 @@ impl<'p> OpList<'p> {
     }
 
     /// Submit as one batch without waiting. The list keeps the submission too, so a clear or drop
-    /// waits for it before scratch goes back to the pool.
+    /// waits for it before scratch goes back to the pool. Pooled arrays stay out of reuse, even if
+    /// freed meanwhile, until the submission completes.
     pub fn submit(&self, device: &dyn GpuDevice, cycle_id: u64) -> Result<Submission> {
-        self.check_device(device)?;
+        let leases = Arc::new(Leases::new(self.validate_and_lease(device)?));
         let submission = Arc::new(self.with_ops(|ops| device.submit_batch(cycle_id, ops))?);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // finished ones let go, so a list submitted every frame stays small
-        pending.retain(|s| !matches!(s.poll(), Ok(SubmissionStatus::Complete) | Err(_)));
-        pending.push(Arc::clone(&submission));
-        Ok(Box::new(Shared(submission)))
+        pending.retain(|(s, held)| {
+            let done = matches!(s.poll(), Ok(SubmissionStatus::Complete) | Err(_));
+            if done {
+                held.release();
+            }
+            !done
+        });
+        pending.push((Arc::clone(&submission), Arc::clone(&leases)));
+        Ok(Box::new(Shared(submission, leases)))
     }
 
-    fn check_device(&self, device: &dyn GpuDevice) -> Result<()> {
+    /// Checks the device and sizes, and leases every pooled array in one pass. A free racing this
+    /// either lands first, so the lease fails, or sees the lease and retires the buffer.
+    fn validate_and_lease(&self, device: &dyn GpuDevice) -> Result<Vec<Lease>> {
         if !addr_eq(device.as_any(), self.pool.device().as_any()) {
             return Err(UsageError::BindingMismatch(
                 "operation list must run on its pool device".into(),
             )
             .into());
         }
+        let mut leases = Vec::new();
         for required in &self.required_buffers {
-            if required.checkout.as_ref().is_some_and(|c| !c.is_live()) {
-                return Err(UsageError::BindingMismatch(
-                    "recorded array was returned to its pool".into(),
-                )
-                .into());
+            if let Some(checkout) = &required.checkout {
+                let Some(lease) = checkout.try_lease() else {
+                    return Err(UsageError::BindingMismatch(
+                        "recorded array was returned to its pool".into(),
+                    )
+                    .into());
+                };
+                leases.push(lease);
             }
             if device.buffer_size(required.buffer)? < required.bytes {
                 return Err(
@@ -231,16 +251,17 @@ impl<'p> OpList<'p> {
                 );
             }
         }
-        Ok(())
+        Ok(leases)
     }
 
     /// Forget the launches and return scratch arrays to the pool, once the list's submissions
     /// finish.
     pub fn clear(&mut self) {
         let pending = take(self.pending.get_mut().unwrap_or_else(|e| e.into_inner()));
-        for submission in pending {
+        for (submission, leases) in pending {
             // an error, like a lost device, means the work is not running either
             let _ = submission.wait(Duration::MAX);
+            leases.release();
         }
         self.ops.clear();
         self.required_buffers.clear();
