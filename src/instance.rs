@@ -36,7 +36,8 @@ impl Instance {
             .collect()
     }
 
-    /// Best adapter matching `req` across all backends, or `None`. A backend other than
+    /// The first backend, in the order they were added, with an adapter matching `req`, or
+    /// `None`. Each backend ranks its own adapters by `req.power`. A backend other than
     /// [`BackendPreference::Auto`] only matches adapters of that backend.
     pub fn request_adapter(&self, req: AdapterRequest) -> Option<Adapter> {
         self.backends

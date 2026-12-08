@@ -4,7 +4,7 @@ use crate::types::{BackendPreference, Features, PowerPreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AdapterRequest {
-    /// Preferred backend. `Auto` picks the best available native one.
+    /// Preferred backend. `Auto` takes the first registered backend that has a match.
     pub backend: BackendPreference,
     pub power: PowerPreference,
 }
