@@ -57,6 +57,8 @@ pub struct MetalCommandList {
     /// Handles `bind_checked` took, checked again at submit.
     checked_buffers: HashSet<BufferHandle>,
     checked_textures: HashSet<TextureHandle>,
+    /// Buffer slots the list references, for the busy check once it is in flight.
+    used: Vec<u32>,
 }
 
 /// A usage the handle at this position needs.
@@ -90,6 +92,7 @@ impl MetalCommandList {
             error: None,
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
+            used: Vec::new(),
         }
     }
 
@@ -152,7 +155,7 @@ impl MetalCommandList {
 
     /// The buffer to commit, and the error the submit returns after it runs. Handles from
     /// `bind_checked` must still be live.
-    pub(crate) fn finish(mut self) -> (CommandBuffer, Option<GpuError>) {
+    pub(crate) fn finish(mut self) -> (CommandBuffer, Option<GpuError>, Vec<u32>) {
         if self.error.is_none()
             && let Err(error) = self.recheck()
         {
@@ -167,7 +170,10 @@ impl MetalCommandList {
             Some(cmd) => cmd,
             None => self.inner.command_buffer(),
         };
-        (cmd, self.error.take())
+        let mut used = take(&mut self.used);
+        used.sort_unstable();
+        used.dedup();
+        (cmd, self.error.take(), used)
     }
 
     /// Keeps the first error and lets go of what is bound, so nothing draws with stale state.
@@ -264,6 +270,8 @@ impl MetalCommandList {
             .and_then(|b| b.get(handle).map(|b| b.buf.clone()));
         if found.is_none() {
             self.fail(GpuError::Dispatch(format!("metal: {what}: stale buffer")));
+        } else {
+            self.used.push(handle.index());
         }
         found
     }
@@ -284,6 +292,7 @@ impl MetalCommandList {
             log::error!("[zengpu-metal] {what} without a pipeline in a pass; skipped");
             return None;
         }
+        let (args_slot, count_slot) = (args.index(), count.index());
         let found = {
             let buffers = self.inner.buffers.lock().ok()?;
             match (buffers.get(args), buffers.get(count)) {
@@ -301,6 +310,7 @@ impl MetalCommandList {
                 return None;
             }
         };
+        self.used.extend([args_slot, count_slot]);
         let pipeline = count::pipeline(&self.inner.count_clamp, &self.inner.device)?;
         let inner = Arc::clone(&self.inner);
         let pre = self.pre.get_or_insert_with(|| inner.command_buffer());
@@ -615,13 +625,13 @@ impl RenderCommands for MetalCommandList {
                 len += 4;
             }
         }
-        if len == 0 {
-            return;
+        if len > 0 {
+            let len = len.next_multiple_of(16).min(PUSH_BYTES);
+            let ptr = pc.as_ptr() as *const c_void;
+            enc.set_vertex_bytes(PUSH_BUFFER_INDEX, len as u64, ptr);
+            enc.set_fragment_bytes(PUSH_BUFFER_INDEX, len as u64, ptr);
         }
-        let len = len.next_multiple_of(16).min(PUSH_BYTES);
-        let ptr = pc.as_ptr() as *const c_void;
-        enc.set_vertex_bytes(PUSH_BUFFER_INDEX, len as u64, ptr);
-        enc.set_fragment_bytes(PUSH_BUFFER_INDEX, len as u64, ptr);
+        self.used.extend_from_slice(bindings.buffers);
     }
 
     fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle, offset: u64) {

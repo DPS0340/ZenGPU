@@ -163,6 +163,13 @@ impl Completions {
 unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
 
+fn is_done(cmd: &CommandBufferRef) -> bool {
+    matches!(
+        cmd.status(),
+        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+    )
+}
+
 /// Locks the table. A poisoned lock is treated as a lost device.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| GpuError::DeviceLost)
@@ -193,6 +200,17 @@ impl Inner {
         } else {
             cmd.commit();
         }
+    }
+
+    /// Marks `slots` busy until `cmd` completes. Finished entries are dropped first.
+    pub(crate) fn track(&self, cmd: &CommandBufferRef, slots: Vec<u32>) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let mut in_flight = lock(&self.in_flight)?;
+        in_flight.retain(|(cmd, _)| !is_done(cmd));
+        in_flight.push((cmd.to_owned(), slots));
+        Ok(())
     }
 
     pub(crate) fn commit_and_wait(&self, cmd: &CommandBufferRef) -> Result<()> {
@@ -451,7 +469,9 @@ impl MetalDevice {
     /// A command the list could not record is returned as the error, after what was recorded
     /// before it is committed.
     pub fn submit_list(&self, list: super::command::MetalCommandList) -> Result<u64> {
-        let (cmd, recorded) = list.finish();
+        let (cmd, recorded, used) = list.finish();
+        // tracked first: no window where the buffer reads free
+        self.inner.track(&cmd, used)?;
         self.inner.commit(&cmd);
         recorded.map_or(Ok(0), Err)
     }
@@ -463,7 +483,7 @@ impl MetalDevice {
 
     /// Errors as [`Self::submit_list`].
     pub fn submit_and_wait(&self, list: super::command::MetalCommandList) -> Result<()> {
-        let (cmd, recorded) = list.finish();
+        let (cmd, recorded, _) = list.finish();
         self.inner.commit_and_wait(&cmd)?;
         recorded.map_or(Ok(()), Err)
     }
@@ -645,12 +665,7 @@ impl MetalDevice {
     /// Whether async work still uses the buffer. Drops finished work first.
     fn is_busy(&self, index: u32) -> Result<bool> {
         let mut in_flight = lock(&self.inner.in_flight)?;
-        in_flight.retain(|(cmd, _)| {
-            !matches!(
-                cmd.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            )
-        });
+        in_flight.retain(|(cmd, _)| !is_done(cmd));
         Ok(in_flight.iter().any(|(_, slots)| slots.contains(&index)))
     }
 
@@ -1904,5 +1919,33 @@ mod tests {
             return;
         };
         assert_eq!(MetalDevice::new(device).is_err(), legacy_metal());
+    }
+
+    #[test]
+    fn a_tracked_list_keeps_its_buffers_busy_until_it_finishes() {
+        use zengpu_hal::{BufferDesc, BufferUsage, GraphicsDevice, MemoryUsage, RenderCommands};
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let Ok(device) = MetalDevice::new(device) else {
+            return;
+        };
+        let desc = |usage| BufferDesc {
+            size: 64,
+            usage,
+            memory: MemoryUsage::Upload,
+        };
+        let vertices = device.create_buffer(desc(BufferUsage::VERTEX)).unwrap();
+        let other = device.create_buffer(desc(BufferUsage::VERTEX)).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, vertices, 0);
+        let (cmd, recorded, used) = list.finish();
+        assert!(recorded.is_none());
+        device.inner.track(&cmd, used).unwrap();
+        // not committed yet, so it cannot be done
+        assert!(device.buffer_busy(vertices));
+        assert!(!device.buffer_busy(other));
+        device.inner.commit_and_wait(&cmd).unwrap();
+        assert!(!device.buffer_busy(vertices));
     }
 }

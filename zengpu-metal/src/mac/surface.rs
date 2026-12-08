@@ -211,8 +211,9 @@ impl Surface for MetalSurface {
 
     fn present(&self, frame: Self::Frame, list: Self::CommandList) -> Result<()> {
         // the frame still goes out, then the error is returned
-        let (cmd, recorded) = list.finish();
+        let (cmd, recorded, used) = list.finish();
         cmd.present_drawable(&frame.drawable);
+        self.inner.track(&cmd, used)?;
         self.inner.commit(&cmd);
         drop(frame);
         recorded.map_or(Ok(()), Err)
