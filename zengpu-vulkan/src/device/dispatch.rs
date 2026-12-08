@@ -68,9 +68,19 @@ impl VulkanDevice {
                 return Err(error);
             }
         };
+        let locks = match list.lock_targets() {
+            Ok(locks) => locks,
+            Err(error) => {
+                self.fence_pool.release(fence);
+                pool.release(cmd);
+                return Err(error);
+            }
+        };
+        let pre = locks.fixup;
+        let cmds = [pre.unwrap_or(cmd), cmd];
         let submit_info = vk::SubmitInfo {
-            command_buffer_count: 1,
-            p_command_buffers: &cmd,
+            command_buffer_count: if pre.is_some() { 2 } else { 1 },
+            p_command_buffers: cmds[usize::from(pre.is_none())..].as_ptr(),
             ..Default::default()
         };
         let submitted = {
@@ -85,9 +95,11 @@ impl VulkanDevice {
         };
         match submitted {
             Ok(serial) => {
+                locks.commit();
                 self.lifetime.lock().unwrap().mark_used(&uses, serial);
                 self.in_flight.lock().unwrap().push(RawSubmit {
                     cmd,
+                    pre,
                     fence,
                     serial,
                     pool,
@@ -95,6 +107,7 @@ impl VulkanDevice {
                 recorded.map_or(Ok(serial), Err)
             }
             Err(error) => {
+                locks.abort();
                 self.fence_pool.release(fence);
                 pool.release(cmd);
                 Err(error)
@@ -186,9 +199,19 @@ impl VulkanDevice {
                 return Err(error);
             }
         };
+        let locks = match list.lock_targets() {
+            Ok(locks) => locks,
+            Err(error) => {
+                self.fence_pool.release(fence);
+                pool.release(cmd);
+                return Err(error);
+            }
+        };
+        let pre = locks.fixup;
+        let cmds = [pre.unwrap_or(cmd), cmd];
         let submit_info = vk::SubmitInfo {
-            command_buffer_count: 1,
-            p_command_buffers: &cmd,
+            command_buffer_count: if pre.is_some() { 2 } else { 1 },
+            p_command_buffers: cmds[usize::from(pre.is_none())..].as_ptr(),
             ..Default::default()
         };
         let submitted = {
@@ -203,9 +226,11 @@ impl VulkanDevice {
         };
         match submitted {
             Ok(serial) => {
+                locks.commit();
                 self.lifetime.lock().unwrap().mark_used(&uses, serial);
                 self.finish_raw(RawSubmit {
                     cmd,
+                    pre,
                     fence,
                     serial,
                     pool,
@@ -213,6 +238,7 @@ impl VulkanDevice {
                 recorded.map_or(Ok(()), Err)
             }
             Err(error) => {
+                locks.abort();
                 self.fence_pool.release(fence);
                 pool.release(cmd);
                 Err(error)
@@ -277,6 +303,7 @@ impl VulkanDevice {
         match submitted {
             Ok(serial) => Ok(RawSubmit {
                 cmd,
+                pre: None,
                 fence,
                 serial,
                 pool: Arc::clone(&self.cmd_list_pool),
@@ -326,6 +353,9 @@ impl VulkanDevice {
         self.inner.serials.complete(pending.serial);
         self.fence_pool.release(pending.fence);
         pending.pool.release(pending.cmd);
+        if let Some(pre) = pending.pre {
+            pending.pool.release(pre);
+        }
     }
 
     fn abandon_raw(&self, pending: RawSubmit) {
@@ -335,6 +365,9 @@ impl VulkanDevice {
         self.inner.serials.complete(pending.serial);
         unsafe { self.inner.device.destroy_fence(pending.fence, None) };
         pending.pool.release(pending.cmd);
+        if let Some(pre) = pending.pre {
+            pending.pool.release(pre);
+        }
     }
 
     /// Does not touch resource tables or deferred frees: callers can hold their
@@ -1335,6 +1368,8 @@ pub(super) unsafe fn hand_off(dev: &Device, cmd: vk::CommandBuffer, graphics: bo
 
 pub(crate) struct RawSubmit {
     cmd: vk::CommandBuffer,
+    /// Layout fix-up buffer submitted ahead of `cmd`.
+    pre: Option<vk::CommandBuffer>,
     fence: vk::Fence,
     serial: u64,
     pool: Arc<CmdListPool>,

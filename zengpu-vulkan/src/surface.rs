@@ -39,7 +39,7 @@ pub struct VulkanSurface {
     targets: Mutex<Vec<TargetHandle>>,
     /// Command buffer for in-flight slot `current`. Returned to the pool once that slot's
     /// fence signals.
-    pending_cmd: Mutex<Vec<Option<vk::CommandBuffer>>>,
+    pending_cmd: Mutex<Vec<[Option<vk::CommandBuffer>; 2]>>,
     /// The frame handed out and not yet presented: `(current, index)`.
     outstanding: Mutex<Option<(usize, u32)>>,
 }
@@ -57,7 +57,7 @@ impl VulkanSurface {
             render_targets: Arc::clone(&device.render_targets),
             cmd_list_pool: Arc::clone(&device.cmd_list_pool),
             targets: Mutex::new(Vec::new()),
-            pending_cmd: Mutex::new(vec![None; FRAMES_IN_FLIGHT]),
+            pending_cmd: Mutex::new(vec![[None; 2]; FRAMES_IN_FLIGHT]),
             outstanding: Mutex::new(None),
         };
         surface.rebuild_targets();
@@ -133,45 +133,11 @@ impl VulkanSurface {
         let recreated = self
             .swapchain
             .end_frame(&BeginFrame::Image { current, index }, cmd)?;
-        self.pending_cmd.lock().unwrap()[current] = Some(cmd);
+        self.pending_cmd.lock().unwrap()[current] = [Some(cmd), None];
         if recreated {
             self.rebuild_targets();
         }
         Ok(())
-    }
-
-    fn transition_to_present(&self, cmd: vk::CommandBuffer, target: TargetHandle) {
-        let mut render_targets = self.render_targets.lock().unwrap();
-        let Some(rt) = render_targets.get_mut(target) else {
-            return;
-        };
-        if rt.layout == vk::ImageLayout::PRESENT_SRC_KHR {
-            return;
-        }
-        let barrier = vk::ImageMemoryBarrier {
-            old_layout: rt.layout,
-            new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-            src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            dst_access_mask: vk::AccessFlags::empty(),
-            image: rt.image,
-            subresource_range: COLOR_SUBRESOURCE,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            ..Default::default()
-        };
-        rt.layout = vk::ImageLayout::PRESENT_SRC_KHR;
-        drop(render_targets);
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
     }
 }
 
@@ -213,7 +179,10 @@ impl Surface for VulkanSurface {
                 Ok(Acquire::Skip)
             }
             BeginFrame::Image { current, index } => {
-                if let Some(cmd) = self.pending_cmd.lock().unwrap()[current].take() {
+                for cmd in self.pending_cmd.lock().unwrap()[current]
+                    .iter_mut()
+                    .filter_map(Option::take)
+                {
                     self.cmd_list_pool.release(cmd);
                 }
                 let target = self.targets.lock().unwrap()[index as usize];
@@ -239,8 +208,8 @@ impl Surface for VulkanSurface {
         };
 
         let uses = list.used_buffers();
+        list.transition_to_present(frame.target);
         let cmd = list.raw();
-        self.transition_to_present(cmd, frame.target);
         unsafe {
             self.inner
                 .device
@@ -251,8 +220,26 @@ impl Surface for VulkanSurface {
         // from here the frame is submitted or failed for good; either way not dropped
         let cmd = list.take_cmd();
         self.outstanding.lock().unwrap().take();
-        let recreated = self.swapchain.end_frame_using(&frame.state, cmd, &uses)?;
-        self.pending_cmd.lock().unwrap()[current] = Some(cmd);
+        let locks = match list.lock_targets() {
+            Ok(locks) => locks,
+            Err(error) => {
+                self.cmd_list_pool.release(cmd);
+                return Err(error);
+            }
+        };
+        let pre = locks.fixup;
+        let mut submitted = false;
+        let result = self
+            .swapchain
+            .end_frame_using(&frame.state, pre, cmd, &uses, &mut submitted);
+        if submitted {
+            locks.commit();
+            self.pending_cmd.lock().unwrap()[current] = [Some(cmd), pre];
+        } else {
+            locks.abort();
+            self.cmd_list_pool.release(cmd);
+        }
+        let recreated = result?;
         if recreated {
             self.rebuild_targets();
         }
@@ -270,6 +257,7 @@ impl Drop for VulkanSurface {
                 .get_mut()
                 .unwrap()
                 .iter_mut()
+                .flatten()
                 .filter_map(Option::take)
             {
                 self.cmd_list_pool.release(cmd);

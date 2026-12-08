@@ -1987,6 +1987,132 @@ mod tests {
         }
     }
 
+    fn clear_pass(
+        device: &VulkanDevice,
+        target: TargetHandle,
+        load: LoadOp,
+        sample_after: bool,
+    ) -> VulkanCommandList {
+        let mut cmd = device.create_command_list().unwrap();
+        let color = [ColorAttachment {
+            target,
+            load,
+            store: true,
+            sample_after,
+        }];
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &color,
+            depth: None,
+        });
+        cmd.end_render_pass();
+        cmd
+    }
+
+    fn tracked_layout(device: &VulkanDevice, target: TargetHandle) -> vk::ImageLayout {
+        device
+            .render_targets
+            .lock()
+            .unwrap()
+            .get(target)
+            .unwrap()
+            .layout
+    }
+
+    fn resting_layout(device: &VulkanDevice, target: TargetHandle) -> vk::ImageLayout {
+        device
+            .render_targets
+            .lock()
+            .unwrap()
+            .get(target)
+            .unwrap()
+            .resting
+    }
+
+    /// A list that is dropped leaves the shared layout alone, so the next pass transitions from
+    /// the layout the image really has.
+    #[test]
+    fn dropped_list_leaves_the_tracked_layout() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let (tex, target) = render_target(device, format, 2, 2);
+        drop(clear_pass(
+            device,
+            target,
+            LoadOp::Clear([1.0, 0.0, 0.0, 1.0]),
+            false,
+        ));
+        assert_eq!(tracked_layout(device, target), vk::ImageLayout::UNDEFINED);
+        device
+            .submit_and_wait(clear_pass(device, target, LoadOp::Clear(CLEAR), true))
+            .unwrap();
+        assert_eq!(
+            tracked_layout(device, target),
+            resting_layout(device, target)
+        );
+        assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
+        device.destroy_texture(tex);
+    }
+
+    /// Lists recorded A then B and submitted B then A: A gets a fix-up from B's layout to the one
+    /// it assumed, and the shared layout ends as A's.
+    #[test]
+    fn lists_submitted_out_of_record_order_fix_up_layouts() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let (tex, target) = render_target(device, format, 2, 2);
+        let a = clear_pass(device, target, LoadOp::Clear(CLEAR), true);
+        let b = clear_pass(device, target, LoadOp::Clear([0.0, 1.0, 0.0, 1.0]), false);
+        device.submit_and_wait(b).unwrap();
+        assert_eq!(
+            tracked_layout(device, target),
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+        device.submit_and_wait(a).unwrap();
+        assert_eq!(
+            tracked_layout(device, target),
+            resting_layout(device, target)
+        );
+        assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
+        device.destroy_texture(tex);
+    }
+
+    /// Two lists recorded before either runs, both first using a never-drawn target: B's Load keeps
+    /// what A cleared.
+    #[test]
+    fn load_on_a_never_drawn_target_keeps_the_earlier_lists_content() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let tex = device
+            .create_texture(TextureDesc {
+                width: 2,
+                height: 2,
+                depth: 1,
+                format,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::TRANSFER_SRC,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: 1,
+                array_layers: 1,
+            })
+            .unwrap();
+        let target = device.register_color_target(tex).unwrap();
+        let a = clear_pass(device, target, LoadOp::Clear(CLEAR), false);
+        let b = clear_pass(device, target, LoadOp::Load, true);
+        device.submit_and_wait(a).unwrap();
+        device.submit_and_wait(b).unwrap();
+        assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
+        device.destroy_texture(tex);
+    }
+
     /// A pass into a never-uploaded target still reads back: it marks the texture as holding
     /// texels, so the copy does not start from `UNDEFINED`.
     /// One indirect call with two draws, the second from instance 1: each instance covers its

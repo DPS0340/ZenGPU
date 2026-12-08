@@ -285,16 +285,20 @@ impl Swapchain {
     /// Submit `cmd` and present. `true` if the swapchain was recreated: rebuild framebuffers and
     /// depth before the next frame. No-op (`Ok(false)`) for `Skip` and `Recreated`.
     pub fn end_frame(&self, frame: &BeginFrame, cmd: vk::CommandBuffer) -> Result<bool> {
-        self.end_frame_using(frame, cmd, &[])
+        self.end_frame_using(frame, None, cmd, &[], &mut false)
     }
 
     /// `end_frame` that also marks the buffer slots `uses` busy until this frame's serial
-    /// finishes, which `begin_frame` completes when the slot comes round again.
+    /// finishes, which `begin_frame` completes when the slot comes round again. `pre` runs
+    /// ahead of `cmd` in the same submit. `submitted` says whether the queue took the work, which
+    /// an error after the submit (a failed present) leaves true.
     pub(crate) fn end_frame_using(
         &self,
         frame: &BeginFrame,
+        pre: Option<vk::CommandBuffer>,
         cmd: vk::CommandBuffer,
         uses: &[u32],
+        submitted: &mut bool,
     ) -> Result<bool> {
         let (current, index) = match *frame {
             BeginFrame::Image { current, index } => (current, index),
@@ -304,13 +308,13 @@ impl Swapchain {
         let wait_semaphores = [self.image_available[current]];
         let signal_semaphores = [self.resources.lock().unwrap().render_finished[index as usize]];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let cmd_bufs = [cmd];
+        let cmd_bufs = [pre.unwrap_or(cmd), cmd];
         let submit_info = vk::SubmitInfo {
             wait_semaphore_count: 1,
             p_wait_semaphores: wait_semaphores.as_ptr(),
             p_wait_dst_stage_mask: wait_stages.as_ptr(),
-            command_buffer_count: 1,
-            p_command_buffers: cmd_bufs.as_ptr(),
+            command_buffer_count: if pre.is_some() { 2 } else { 1 },
+            p_command_buffers: cmd_bufs[usize::from(pre.is_none())..].as_ptr(),
             signal_semaphore_count: 1,
             p_signal_semaphores: signal_semaphores.as_ptr(),
             ..Default::default()
@@ -327,6 +331,7 @@ impl Swapchain {
                     .queue_submit(self.inner.queue, &[submit_info], self.in_flight[current])
                     .map_err(|e| map_vk_err("queue_submit", e))?;
             }
+            *submitted = true;
             self.inner.serials.next()
         };
         self.lifetime.lock().unwrap().mark_used(uses, serial);

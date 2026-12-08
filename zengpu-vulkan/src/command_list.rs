@@ -8,7 +8,7 @@ use std::{
     mem,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use ash::vk;
@@ -199,6 +199,60 @@ fn store_op(store: bool) -> vk::AttachmentStoreOp {
     }
 }
 
+/// A render target this list touched. Shared state is written only when the list is submitted.
+struct Tracked {
+    target: TargetHandle,
+    image: vk::Image,
+    resting: vk::ImageLayout,
+    texture: Option<TextureHandle>,
+    depth: bool,
+    /// Layout the list assumed at first use.
+    expected: vk::ImageLayout,
+    /// Layout after the last command recorded so far.
+    current: vk::ImageLayout,
+    /// A pass left it sampled: the texture holds texels once the list runs.
+    sampled: bool,
+}
+
+type Textures = SlotMap<marker::Texture, VulkanTexture>;
+type RenderTargets = SlotMap<marker::RenderTarget, VulkanRenderTarget>;
+
+/// Target tables locked from fix-up to queue submit, so shared layouts publish in queue order.
+/// Lock order: textures, then render targets, then the queue.
+pub(crate) struct TargetLocks<'a> {
+    list: &'a VulkanCommandList,
+    held: Option<(MutexGuard<'a, Textures>, MutexGuard<'a, RenderTargets>)>,
+    /// Ended buffer that moves images from their actual layout to the one the list assumed.
+    /// Submit it ahead of the list's own.
+    pub(crate) fixup: Option<vk::CommandBuffer>,
+}
+
+impl TargetLocks<'_> {
+    /// The submit happened: the list's layouts and texels are now the shared state.
+    pub(crate) fn commit(mut self) {
+        let Some((mut textures, mut targets)) = self.held.take() else {
+            return;
+        };
+        for t in &self.list.tracked {
+            if let Some(rt) = targets.get_mut(t.target) {
+                rt.layout = t.current;
+            }
+            if t.sampled
+                && let Some(tex) = t.texture.and_then(|h| textures.get_mut(h))
+            {
+                tex.mark_ready(0, 0);
+            }
+        }
+    }
+
+    /// The submit failed: nothing publishes, the fix-up goes back.
+    pub(crate) fn abort(self) {
+        if let Some(fixup) = self.fixup {
+            self.list.pool.release(fixup);
+        }
+    }
+}
+
 /// Maximum color attachments per render pass, so `begin_render_pass` can use a stack array.
 const MAX_COLOR_ATTACHMENTS: usize = 4;
 const MAX_VERTEX_BUFFERS: usize = 8;
@@ -232,6 +286,8 @@ pub struct VulkanCommandList {
     pending_shader_read: [Option<TargetHandle>; MAX_COLOR_ATTACHMENTS],
     /// A depth texture drawn in this pass, moved to its sampled layout in `end_render_pass`.
     pending_depth_read: Option<TargetHandle>,
+    /// Targets drawn into, in first-use order.
+    tracked: Vec<Tracked>,
     /// The first command that could not be recorded. Later binds, draws and dispatches are
     /// skipped and the submit returns it.
     error: Option<GpuError>,
@@ -439,6 +495,7 @@ impl VulkanCommandList {
             current_index_buffer: None,
             pending_shader_read: [None; MAX_COLOR_ATTACHMENTS],
             pending_depth_read: None,
+            tracked: Vec::new(),
             error: None,
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
@@ -551,6 +608,165 @@ impl VulkanCommandList {
     pub(crate) fn take_cmd(&mut self) -> vk::CommandBuffer {
         self.taken = true;
         self.cmd
+    }
+
+    /// Index of `target`'s entry, made on first use from the layout shared state shows now.
+    fn track(
+        &mut self,
+        target: TargetHandle,
+        rt: &VulkanRenderTarget,
+        expected: vk::ImageLayout,
+        depth: bool,
+    ) -> usize {
+        if let Some(i) = self.tracked.iter().position(|t| t.target == target) {
+            return i;
+        }
+        self.tracked.push(Tracked {
+            target,
+            image: rt.image,
+            resting: rt.resting,
+            texture: rt.texture,
+            depth,
+            expected,
+            current: expected,
+            sampled: false,
+        });
+        self.tracked.len() - 1
+    }
+
+    /// Locks the tables and records what the shared layouts need before this list runs. Call after
+    /// `take_cmd`, hold across the queue submit, then `commit` or `abort`.
+    pub(crate) fn lock_targets(&self) -> Result<TargetLocks<'_>> {
+        if self.tracked.is_empty() {
+            return Ok(TargetLocks {
+                list: self,
+                held: None,
+                fixup: None,
+            });
+        }
+        let textures = self.textures.lock().unwrap();
+        let targets = self.render_targets.lock().unwrap();
+        let mut fixup: Option<vk::CommandBuffer> = None;
+        let mut recorded = Ok(());
+        for t in &self.tracked {
+            let Some(rt) = targets.get(t.target) else {
+                continue;
+            };
+            let actual = if rt.layout == vk::ImageLayout::UNDEFINED
+                && !t.depth
+                && rt
+                    .texture
+                    .and_then(|h| textures.get(h))
+                    .is_some_and(|tex| tex.is_ready(0, 0))
+            {
+                rt.resting
+            } else {
+                rt.layout
+            };
+            // from UNDEFINED the list's own first barrier already discards
+            if actual == t.expected || t.expected == vk::ImageLayout::UNDEFINED {
+                continue;
+            }
+            let cmd = match fixup {
+                Some(cmd) => cmd,
+                None => match self.pool.acquire() {
+                    Ok(cmd) => *fixup.insert(cmd),
+                    Err(e) => {
+                        recorded = Err(e);
+                        break;
+                    }
+                },
+            };
+            let barrier = vk::ImageMemoryBarrier {
+                old_layout: actual,
+                new_layout: t.expected,
+                src_access_mask: vk::AccessFlags::MEMORY_WRITE,
+                dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                image: t.image,
+                subresource_range: if t.depth {
+                    DEPTH_SUBRESOURCE
+                } else {
+                    COLOR_SUBRESOURCE
+                },
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                ..Default::default()
+            };
+            // a swapchain image is only safe after its acquire wait, at color output
+            let swapchain = t.texture.is_none() && !t.depth;
+            let src_stage = if swapchain {
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            } else {
+                vk::PipelineStageFlags::ALL_COMMANDS
+            };
+            unsafe {
+                self.inner.device.cmd_pipeline_barrier(
+                    cmd,
+                    src_stage,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+            }
+        }
+        if recorded.is_ok()
+            && let Some(cmd) = fixup
+        {
+            recorded = unsafe { self.inner.device.end_command_buffer(cmd) }
+                .map_err(|e| GpuError::Backend(format!("end fix-up buffer: {e}")));
+        }
+        if let Err(e) = recorded {
+            if let Some(cmd) = fixup {
+                self.pool.release(cmd);
+            }
+            return Err(e);
+        }
+        Ok(TargetLocks {
+            list: self,
+            held: Some((textures, targets)),
+            fixup,
+        })
+    }
+
+    /// Moves a swapchain target to `PRESENT_SRC_KHR`. Dynamic rendering makes no automatic
+    /// transitions: do this before ending the list for a present.
+    pub(crate) fn transition_to_present(&mut self, target: TargetHandle) {
+        let render_targets = Arc::clone(&self.render_targets);
+        let targets = render_targets.lock().unwrap();
+        let Some(rt) = targets.get(target) else {
+            return;
+        };
+        let i = self.track(target, rt, rt.layout, false);
+        let (image, old) = (rt.image, self.tracked[i].current);
+        drop(targets);
+        if old == vk::ImageLayout::PRESENT_SRC_KHR {
+            return;
+        }
+        let barrier = vk::ImageMemoryBarrier {
+            old_layout: old,
+            new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+            src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            dst_access_mask: vk::AccessFlags::empty(),
+            image,
+            subresource_range: COLOR_SUBRESOURCE,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            ..Default::default()
+        };
+        self.tracked[i].current = vk::ImageLayout::PRESENT_SRC_KHR;
+        unsafe {
+            self.inner.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
     }
 
     fn transition_color(&self, image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
@@ -692,13 +908,16 @@ impl VulkanCommandList {
             );
         }
     }
-    /// Per color attachment: uploaded to since the layout was last tracked. Read with one
-    /// lock at a time.
+    /// Per color attachment new to this list: uploaded to since the layout was last tracked. Read
+    /// with one lock at a time.
     fn uploaded_targets(&self, color: &[ColorAttachment]) -> [bool; MAX_COLOR_ATTACHMENTS] {
         let mut backing = [None; MAX_COLOR_ATTACHMENTS];
         {
             let targets = self.render_targets.lock().unwrap();
             for (slot, att) in color.iter().enumerate() {
+                if self.tracked.iter().any(|t| t.target == att.target) {
+                    continue;
+                }
                 backing[slot] = targets
                     .get(att.target)
                     .filter(|rt| rt.layout == vk::ImageLayout::UNDEFINED)
@@ -719,17 +938,35 @@ impl VulkanCommandList {
 
     /// `None` for a stale handle.
     fn color_attachment_info(
-        &self,
-        targets: &mut SlotMap<marker::RenderTarget, VulkanRenderTarget>,
+        &mut self,
+        targets: &SlotMap<marker::RenderTarget, VulkanRenderTarget>,
         att: &ColorAttachment,
+        uploaded: bool,
     ) -> Option<(vk::RenderingAttachmentInfo<'static>, vk::Extent2D)> {
-        let rt = targets.get_mut(att.target)?;
-        self.transition_color(
-            rt.image,
-            rt.layout,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
-        rt.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let rt = targets.get(att.target)?;
+        let expected = if uploaded && rt.layout == vk::ImageLayout::UNDEFINED {
+            rt.resting
+        } else {
+            rt.layout
+        };
+        // a Load from UNDEFINED wants the content: the submit moves the image in its fix-up
+        let deferred = expected == vk::ImageLayout::UNDEFINED
+            && matches!(att.load, LoadOp::Load)
+            && !self.tracked.iter().any(|t| t.target == att.target);
+        let expected = if deferred {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        } else {
+            expected
+        };
+        let i = self.track(att.target, rt, expected, false);
+        if !deferred {
+            self.transition_color(
+                rt.image,
+                self.tracked[i].current,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            );
+        }
+        self.tracked[i].current = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
         let (load_op, clear_value) = color_load_op(att.load);
         Some((
             vk::RenderingAttachmentInfo {
@@ -746,17 +983,28 @@ impl VulkanCommandList {
 
     /// `None` for a stale handle.
     fn depth_attachment_info(
-        &self,
-        targets: &mut SlotMap<marker::RenderTarget, VulkanRenderTarget>,
+        &mut self,
+        targets: &SlotMap<marker::RenderTarget, VulkanRenderTarget>,
         att: &DepthAttachment,
     ) -> Option<(vk::RenderingAttachmentInfo<'static>, vk::Extent2D)> {
-        let rt = targets.get_mut(att.target)?;
-        self.transition_depth(
-            rt.image,
-            rt.layout,
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-        );
-        rt.layout = vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL;
+        let rt = targets.get(att.target)?;
+        let deferred = rt.layout == vk::ImageLayout::UNDEFINED
+            && matches!(att.load, LoadOp::Load)
+            && !self.tracked.iter().any(|t| t.target == att.target);
+        let expected = if deferred {
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+        } else {
+            rt.layout
+        };
+        let i = self.track(att.target, rt, expected, true);
+        if !deferred {
+            self.transition_depth(
+                rt.image,
+                self.tracked[i].current,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            );
+        }
+        self.tracked[i].current = vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL;
         let (load_op, clear_value) = depth_load_op(att.load);
         Some((
             vk::RenderingAttachmentInfo {
@@ -874,15 +1122,10 @@ impl RenderCommands for VulkanCommandList {
         let mut extent = vk::Extent2D::default();
         let count = desc.color.len();
         let uploaded = self.uploaded_targets(desc.color);
-        let mut targets = self.render_targets.lock().unwrap();
+        let render_targets = Arc::clone(&self.render_targets);
+        let targets = render_targets.lock().unwrap();
         for (i, att) in desc.color.iter().enumerate() {
-            if uploaded[i]
-                && let Some(rt) = targets.get_mut(att.target)
-                && rt.layout == vk::ImageLayout::UNDEFINED
-            {
-                rt.layout = rt.resting;
-            }
-            if let Some((info, e)) = self.color_attachment_info(&mut targets, att) {
+            if let Some((info, e)) = self.color_attachment_info(&targets, att, uploaded[i]) {
                 color_attachments[i] = info;
                 extent = e;
             }
@@ -894,7 +1137,7 @@ impl RenderCommands for VulkanCommandList {
 
         let depth_info = desc
             .depth
-            .and_then(|d| self.depth_attachment_info(&mut targets, &d));
+            .and_then(|d| self.depth_attachment_info(&targets, &d));
         self.pending_depth_read = desc
             .depth
             .filter(|d| targets.get(d.target).is_some_and(|rt| rt.texture.is_some()))
@@ -1357,33 +1600,22 @@ impl RenderCommands for VulkanCommandList {
             self.inner.dynamic_rendering.cmd_end_rendering(self.cmd);
         }
         let pending = mem::replace(&mut self.pending_shader_read, [None; MAX_COLOR_ATTACHMENTS]);
-        let mut rendered = [None; MAX_COLOR_ATTACHMENTS + 1];
-        let mut targets = self.render_targets.lock().unwrap();
-        if let Some(rt) = self
+        if let Some(i) = self
             .pending_depth_read
             .take()
-            .and_then(|t| targets.get_mut(t))
+            .and_then(|t| self.tracked.iter().position(|e| e.target == t))
         {
-            let image = rt.image;
-            rt.layout = rt.resting;
-            rendered[MAX_COLOR_ATTACHMENTS] = rt.texture;
-            self.depth_to_shader_read(image, rt.resting);
+            let (image, resting) = (self.tracked[i].image, self.tracked[i].resting);
+            self.tracked[i].current = resting;
+            self.tracked[i].sampled = true;
+            self.depth_to_shader_read(image, resting);
         }
-        for (slot, target) in pending.into_iter().enumerate() {
-            if let Some(rt) = target.and_then(|t| targets.get_mut(t)) {
-                let image = rt.image;
-                rt.layout = rt.resting;
-                rendered[slot] = rt.texture;
-                self.transition_to_shader_read(image, rt.resting);
-            }
-        }
-        drop(targets);
-        if rendered.iter().any(Option::is_some) {
-            let mut textures = self.textures.lock().unwrap();
-            for texture in rendered.into_iter().flatten() {
-                if let Some(tex) = textures.get_mut(texture) {
-                    tex.mark_ready(0, 0);
-                }
+        for target in pending.into_iter().flatten() {
+            if let Some(i) = self.tracked.iter().position(|e| e.target == target) {
+                let (image, resting) = (self.tracked[i].image, self.tracked[i].resting);
+                self.tracked[i].current = resting;
+                self.tracked[i].sampled = true;
+                self.transition_to_shader_read(image, resting);
             }
         }
     }
