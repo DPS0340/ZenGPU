@@ -1,6 +1,9 @@
 //! Command-recording value types, consumed by backends when recording a dispatch or draw.
 
-use crate::handle::{BufferHandle, PipelineHandle, QueryPoolHandle};
+use crate::device::GpuDevice;
+use crate::error::{GpuError, Result, UsageError};
+use crate::handle::{BufferHandle, PipelineHandle, QueryPoolHandle, TextureHandle};
+use crate::types::{BufferUsage, TextureUsage};
 
 /// Scalar arguments, kept push-constant sized.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -12,7 +15,8 @@ pub enum Scalar {
 
 /// Resources are referenced by slot index ([`crate::Handle::index`]), not by a per-pipeline
 /// descriptor slot. That keeps the compiler ABI stable as kernels gain arguments. A slot has no
-/// generation, so a destroyed resource can't be detected here.
+/// generation, so a destroyed resource can't be detected here. [`CheckedBindings`] is the
+/// checked path for app code.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Bindings<'a> {
     /// Bindless buffer indices, in `buffer` param declaration order. A graphics draw reads them
@@ -24,6 +28,129 @@ pub struct Bindings<'a> {
     /// [`crate::TextureUsage::STORAGE`] sit at their own [`crate::Handle::index`].
     pub images: &'a [u32],
     pub scalars: &'a [Scalar],
+}
+
+/// [`Bindings`] built from full handles, so owner and generation are checked before any slot
+/// reaches a shader.
+///
+/// [`Self::check`] validates against a device. [`RenderCommands::bind_checked`] validates against
+/// the command list's own device, and again at submit.
+///
+/// [`RenderCommands::bind_checked`]: crate::RenderCommands::bind_checked
+#[derive(Debug, Clone, Default)]
+pub struct CheckedBindings {
+    buffers: Vec<BufferHandle>,
+    textures: Vec<TextureHandle>,
+    images: Vec<TextureHandle>,
+    scalars: Vec<Scalar>,
+    buffer_slots: Vec<u32>,
+    texture_slots: Vec<u32>,
+    image_slots: Vec<u32>,
+}
+
+impl CheckedBindings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Next buffer param. Needs `STORAGE` usage.
+    pub fn buffer(mut self, buffer: BufferHandle) -> Self {
+        self.buffer_slots.push(buffer.index());
+        self.buffers.push(buffer);
+        self
+    }
+
+    /// Next sampled-texture param. Needs `SAMPLED` usage.
+    pub fn texture(mut self, texture: TextureHandle) -> Self {
+        self.texture_slots.push(texture.index());
+        self.textures.push(texture);
+        self
+    }
+
+    /// Next storage-image param. Needs `STORAGE` usage.
+    pub fn image(mut self, image: TextureHandle) -> Self {
+        self.image_slots.push(image.index());
+        self.images.push(image);
+        self
+    }
+
+    pub fn scalar(mut self, scalar: Scalar) -> Self {
+        self.scalars.push(scalar);
+        self
+    }
+
+    pub fn buffers(&self) -> &[BufferHandle] {
+        &self.buffers
+    }
+
+    pub fn textures(&self) -> &[TextureHandle] {
+        &self.textures
+    }
+
+    pub fn images(&self) -> &[TextureHandle] {
+        &self.images
+    }
+
+    pub fn scalars(&self) -> &[Scalar] {
+        &self.scalars
+    }
+
+    /// The slots with no validation. For backends that checked the handles themselves.
+    pub fn unchecked(&self) -> Bindings<'_> {
+        Bindings {
+            buffers: &self.buffer_slots,
+            textures: &self.texture_slots,
+            images: &self.image_slots,
+            scalars: &self.scalars,
+        }
+    }
+
+    /// Fails for a handle that is stale or from another device, or lacks the usage its
+    /// position needs. A device that cannot report texture usage fails every texture.
+    pub fn check(&self, device: &dyn GpuDevice) -> Result<Bindings<'_>> {
+        for &buffer in &self.buffers {
+            match device.buffer_usage(buffer) {
+                Ok(usage) => need(
+                    usage.contains(BufferUsage::STORAGE),
+                    "bound buffer",
+                    "STORAGE",
+                )?,
+                // the size query still checks owner and generation
+                Err(GpuError::Unsupported(_)) => {
+                    device.buffer_size(buffer)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for &texture in &self.textures {
+            let usage = device.texture_usage(texture)?;
+            need(
+                usage.contains(TextureUsage::SAMPLED),
+                "bound texture",
+                "SAMPLED",
+            )?;
+        }
+        for &image in &self.images {
+            let usage = device.texture_usage(image)?;
+            need(
+                usage.contains(TextureUsage::STORAGE),
+                "bound image",
+                "STORAGE",
+            )?;
+        }
+        Ok(self.unchecked())
+    }
+}
+
+fn need(held: bool, resource: &'static str, needed: &'static str) -> Result<()> {
+    if held {
+        Ok(())
+    } else {
+        Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+            resource,
+            needed,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -18,7 +18,7 @@ use crate::submission::{
     CompletedReadback, CompletedSubmission, QueueTicket, ReadSubmission, Submission,
     SubmissionStatus,
 };
-use crate::types::{BackendPreference, Features, Format};
+use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
 
 /// `Send + Sync`, so worker threads can allocate and upload concurrently.
 pub trait GpuDevice: Send + Sync {
@@ -89,6 +89,18 @@ pub trait GpuDevice: Send + Sync {
     /// Validates the handle and returns its byte capacity. No transfer or GPU wait happens.
     fn buffer_size(&self, _buffer: BufferHandle) -> Result<u64> {
         Err(GpuError::Unsupported("buffer size query".into()))
+    }
+
+    /// Validates the handle and returns the usage it was created with. No transfer or GPU wait
+    /// happens. The default returns `GpuError::Unsupported`.
+    fn buffer_usage(&self, _buffer: BufferHandle) -> Result<BufferUsage> {
+        Err(GpuError::Unsupported("buffer usage query".into()))
+    }
+
+    /// Validates the handle and returns the usage the texture was created with. No transfer or
+    /// GPU wait happens. The default returns `GpuError::Unsupported`.
+    fn texture_usage(&self, _texture: TextureHandle) -> Result<TextureUsage> {
+        Err(GpuError::Unsupported("texture usage query".into()))
     }
 
     /// Copies `data` into `buffer` and returns once it is visible to later work. Waits only for

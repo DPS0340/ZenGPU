@@ -4,7 +4,7 @@
 
 use core::ops::Range;
 
-use crate::command::Bindings;
+use crate::command::{Bindings, CheckedBindings};
 use crate::desc::{GraphicsPipelineDesc, SurfaceConfig};
 use crate::error::Result;
 use crate::handle::{BufferHandle, PipelineHandle, QueryPoolHandle, TargetHandle};
@@ -158,6 +158,16 @@ pub trait RenderCommands {
     fn set_viewport_scissor(&mut self, vs: ViewportScissor);
 
     fn bind(&mut self, bindings: Bindings<'_>);
+
+    /// [`Self::bind`] for handles. Each one is checked against this list's device, and again when
+    /// the list is submitted. A failure fails the list like any other bad command: later binds and
+    /// draws are skipped and the submit returns the error.
+    ///
+    /// The default binds the slots unchecked, for lists outside ZenGPU that can't check. ZenGPU's
+    /// own lists check.
+    fn bind_checked(&mut self, bindings: &CheckedBindings) {
+        self.bind(bindings.unchecked());
+    }
 
     /// Vertex data for `slot` starts `offset` bytes into `buffer`.
     fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle, offset: u64);
