@@ -287,6 +287,20 @@ impl GpuDevice for VulkanDevice {
         Ok(buffer.size)
     }
 
+    fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
+        let buffers = self.buffers.lock().unwrap();
+        let buffer = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
+        Ok(buffer.usage)
+    }
+
+    fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
+        let textures = self.textures.lock().unwrap();
+        let texture = textures
+            .get(texture)
+            .ok_or_else(|| stale(texture, &textures))?;
+        Ok(hal_texture_usage(texture.usage))
+    }
+
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;

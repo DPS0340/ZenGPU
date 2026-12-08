@@ -1948,6 +1948,35 @@ pub(crate) fn stale<K, V>(handle: Handle<K>, map: &SlotMap<K, V>) -> GpuError {
     })
 }
 
+/// The usage a texture was created with, read back from its image flags. A depth attachment
+/// reads back as `DEPTH_STENCIL`.
+pub(crate) fn hal_texture_usage(usage: vk::ImageUsageFlags) -> TextureUsage {
+    let flags = [
+        (vk::ImageUsageFlags::SAMPLED, TextureUsage::SAMPLED),
+        (vk::ImageUsageFlags::STORAGE, TextureUsage::STORAGE),
+        (
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            TextureUsage::RENDER_TARGET,
+        ),
+        (
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            TextureUsage::DEPTH_STENCIL,
+        ),
+        (
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            TextureUsage::TRANSFER_SRC,
+        ),
+        (
+            vk::ImageUsageFlags::TRANSFER_DST,
+            TextureUsage::TRANSFER_DST,
+        ),
+    ];
+    flags
+        .into_iter()
+        .filter(|(flag, _)| usage.contains(*flag))
+        .fold(TextureUsage::empty(), |all, (_, hal)| all | hal)
+}
+
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         let idle_through = self.inner.serials.submitted();
@@ -4075,6 +4104,148 @@ mod tests {
         );
         let list = device.create_command_list().unwrap();
         device.submit_and_wait(list).unwrap();
+    }
+
+    fn storage_buffer(device: &VulkanDevice) -> BufferHandle {
+        device
+            .create_buffer(BufferDesc {
+                size: 16,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryUsage::Upload,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn checked_bindings_reject_stale_foreign_and_unfit_handles() {
+        use zengpu_hal::CheckedBindings;
+
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let buffer = storage_buffer(device);
+        let texture = device.create_texture(tex_desc(TexDim::D2)).unwrap();
+        let ok = CheckedBindings::new()
+            .buffer(buffer)
+            .texture(texture)
+            .scalar(Scalar::U32(7));
+        let bindings = ok.check(device).unwrap();
+        assert_eq!(bindings.buffers, [buffer.index()]);
+        assert_eq!(bindings.textures, [texture.index()]);
+        assert_eq!(bindings.scalars, [Scalar::U32(7)]);
+
+        // sampled only, so not a storage image
+        let as_image = CheckedBindings::new().image(texture);
+        assert!(matches!(
+            as_image.check(device),
+            Err(GpuError::InvalidUsage(UsageError::MissingUsage { .. }))
+        ));
+        let vertex_only = device
+            .create_buffer(BufferDesc {
+                size: 16,
+                usage: BufferUsage::VERTEX,
+                memory: MemoryUsage::Upload,
+            })
+            .unwrap();
+        assert!(matches!(
+            CheckedBindings::new().buffer(vertex_only).check(device),
+            Err(GpuError::InvalidUsage(UsageError::MissingUsage { .. }))
+        ));
+
+        if let Some(other) = VulkanInstance::new()
+            .ok()
+            .and_then(|i| i.request_vulkan_adapter())
+            .and_then(|a| a.open_headless(DeviceRequest::default()).ok())
+        {
+            let foreign = storage_buffer(&other);
+            assert!(matches!(
+                CheckedBindings::new().buffer(foreign).check(device),
+                Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+            ));
+            other.destroy_buffer(foreign);
+        }
+
+        device.destroy_buffer(buffer);
+        assert!(matches!(
+            ok.check(device),
+            Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+        ));
+        let buffer = storage_buffer(device);
+        device.destroy_texture(texture);
+        let rebuilt = CheckedBindings::new().buffer(buffer).texture(texture);
+        assert!(matches!(
+            rebuilt.check(device),
+            Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+        ));
+        device.destroy_buffer(buffer);
+        device.destroy_buffer(vertex_only);
+    }
+
+    /// Records a draw that binds `bindings` between `bind_checked` and the `after` step.
+    fn submit_checked(
+        device: &VulkanDevice,
+        bindings: &zengpu_hal::CheckedBindings,
+        after: impl FnOnce(),
+    ) -> Result<()> {
+        let format = Format::Rgba8Unorm;
+        let (out, target) = render_target(device, format, 2, 2);
+        let pipeline = quad_pipeline(device, &HALF_RED_FS, format, None);
+        let mut cmd = device.create_command_list().unwrap();
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[ColorAttachment {
+                target,
+                load: LoadOp::Clear([0.0; 4]),
+                store: true,
+                sample_after: true,
+            }],
+            depth: None,
+        });
+        cmd.set_pipeline(pipeline);
+        cmd.bind_checked(bindings);
+        cmd.draw(0..6, 0..1);
+        cmd.end_render_pass();
+        after();
+        let submitted = device.submit_and_wait(cmd);
+        device.destroy_pipeline(pipeline);
+        device.destroy_texture(out);
+        submitted
+    }
+
+    #[test]
+    fn a_stale_checked_bind_fails_the_submit() {
+        use zengpu_hal::CheckedBindings;
+
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let buffer = storage_buffer(device);
+        let bindings = CheckedBindings::new().buffer(buffer);
+        submit_checked(device, &bindings, || {}).unwrap();
+
+        // gone before the bind
+        device.destroy_buffer(buffer);
+        let submitted = submit_checked(device, &bindings, || {});
+        assert!(
+            matches!(
+                submitted,
+                Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+            ),
+            "{submitted:?}"
+        );
+
+        // gone between the bind and the submit
+        let buffer = storage_buffer(device);
+        let bindings = CheckedBindings::new().buffer(buffer);
+        let submitted = submit_checked(device, &bindings, || device.destroy_buffer(buffer));
+        assert!(
+            matches!(
+                submitted,
+                Err(GpuError::InvalidUsage(UsageError::StaleHandle { .. }))
+            ),
+            "{submitted:?}"
+        );
     }
 
     #[test]

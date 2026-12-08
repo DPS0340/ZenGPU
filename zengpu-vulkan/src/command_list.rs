@@ -3,6 +3,7 @@
 //! Records straight to `ash`: no intermediate command list, no per-frame allocation after warmup.
 
 use std::{
+    collections::HashSet,
     ffi::CString,
     mem,
     ops::Range,
@@ -12,14 +13,15 @@ use std::{
 
 use ash::vk;
 use zengpu_hal::{
-    Bindings, BufferHandle, BufferUsage, ColorAttachment, DepthAttachment, GpuError, IndexFormat,
-    LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc, Result, Scalar,
-    SlotMap, TargetHandle, UsageError, ViewportScissor, marker,
+    Bindings, BufferHandle, BufferUsage, CheckedBindings, ColorAttachment, DepthAttachment,
+    GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc,
+    Result, Scalar, SlotMap, TargetHandle, TextureHandle, TextureUsage, UsageError,
+    ViewportScissor, marker,
 };
 
 use crate::device::{
     VulkanBuffer, VulkanDeviceInner, VulkanPipeline, VulkanQueryPool, VulkanRenderTarget,
-    VulkanTexture, push_constants, stale,
+    VulkanTexture, hal_texture_usage, push_constants, stale,
 };
 
 pub(crate) const COLOR_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -205,6 +207,21 @@ pub struct VulkanCommandList {
     /// The first command that could not be recorded. Later binds, draws and dispatches are
     /// skipped and the submit returns it.
     error: Option<GpuError>,
+    /// Handles `bind_checked` took, checked again at submit.
+    checked_buffers: HashSet<BufferHandle>,
+    checked_textures: HashSet<TextureHandle>,
+}
+
+/// A usage the handle at this position needs.
+fn require(held: bool, resource: &'static str, needed: &'static str) -> Result<()> {
+    if held {
+        Ok(())
+    } else {
+        Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+            resource,
+            needed,
+        }))
+    }
 }
 
 impl VulkanCommandList {
@@ -366,6 +383,8 @@ impl VulkanCommandList {
             pending_shader_read: [None; MAX_COLOR_ATTACHMENTS],
             pending_depth_read: None,
             error: None,
+            checked_buffers: HashSet::new(),
+            checked_textures: HashSet::new(),
         }
     }
 
@@ -379,9 +398,72 @@ impl VulkanCommandList {
         self.current_index_buffer = None;
     }
 
-    /// The error a submit returns after running what was recorded before it.
+    /// The error a submit returns after running what was recorded before it. Handles from
+    /// `bind_checked` must still be live then.
     pub(crate) fn take_error(&mut self) -> Option<GpuError> {
+        if self.error.is_none()
+            && let Err(error) = self.recheck()
+        {
+            self.error = Some(error);
+        }
         self.error.take()
+    }
+
+    /// Checks the handles of one `bind_checked`: live on this device, with the usage their
+    /// position needs.
+    fn check_bound(&self, bindings: &CheckedBindings) -> Result<()> {
+        let buffers = self.buffers.lock().unwrap();
+        for &handle in bindings.buffers() {
+            let buffer = buffers.get(handle).ok_or_else(|| stale(handle, &buffers))?;
+            require(
+                buffer.usage.contains(BufferUsage::STORAGE),
+                "bound buffer",
+                "STORAGE",
+            )?;
+        }
+        drop(buffers);
+        let textures = self.textures.lock().unwrap();
+        for &handle in bindings.textures() {
+            let texture = textures
+                .get(handle)
+                .ok_or_else(|| stale(handle, &textures))?;
+            let usage = hal_texture_usage(texture.usage);
+            require(
+                usage.contains(TextureUsage::SAMPLED),
+                "bound texture",
+                "SAMPLED",
+            )?;
+        }
+        for &handle in bindings.images() {
+            let texture = textures
+                .get(handle)
+                .ok_or_else(|| stale(handle, &textures))?;
+            let usage = hal_texture_usage(texture.usage);
+            require(
+                usage.contains(TextureUsage::STORAGE),
+                "bound image",
+                "STORAGE",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every handle `bind_checked` took is still live.
+    fn recheck(&self) -> Result<()> {
+        let buffers = self.buffers.lock().unwrap();
+        for &handle in &self.checked_buffers {
+            if buffers.get(handle).is_none() {
+                return Err(stale(handle, &buffers));
+            }
+        }
+        drop(buffers);
+        let textures = self.textures.lock().unwrap();
+        for &handle in &self.checked_textures {
+            if textures.get(handle).is_none() {
+                return Err(stale(handle, &textures));
+            }
+        }
+        Ok(())
     }
 
     /// The raw command buffer, for `surface` to end and submit.
@@ -837,6 +919,20 @@ impl RenderCommands for VulkanCommandList {
             self.inner.device.cmd_set_viewport(self.cmd, 0, &[viewport]);
             self.inner.device.cmd_set_scissor(self.cmd, 0, &[scissor]);
         }
+    }
+
+    fn bind_checked(&mut self, bindings: &CheckedBindings) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.check_bound(bindings) {
+            self.fail(error);
+            return;
+        }
+        self.checked_buffers.extend(bindings.buffers());
+        self.checked_textures.extend(bindings.textures());
+        self.checked_textures.extend(bindings.images());
+        self.bind(bindings.unchecked());
     }
 
     fn bind(&mut self, bindings: Bindings<'_>) {
