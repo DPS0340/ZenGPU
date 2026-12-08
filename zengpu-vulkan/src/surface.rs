@@ -40,6 +40,8 @@ pub struct VulkanSurface {
     /// Command buffer for in-flight slot `current`. Returned to the pool once that slot's
     /// fence signals.
     pending_cmd: Mutex<Vec<Option<vk::CommandBuffer>>>,
+    /// The frame handed out and not yet presented: `(current, index)`.
+    outstanding: Mutex<Option<(usize, u32)>>,
 }
 
 impl VulkanSurface {
@@ -56,6 +58,7 @@ impl VulkanSurface {
             cmd_list_pool: Arc::clone(&device.cmd_list_pool),
             targets: Mutex::new(Vec::new()),
             pending_cmd: Mutex::new(vec![None; FRAMES_IN_FLIGHT]),
+            outstanding: Mutex::new(None),
         };
         surface.rebuild_targets();
         Ok(surface)
@@ -89,6 +92,54 @@ impl VulkanSurface {
 
     /// Barrier `target` to `PRESENT_SRC_KHR` if needed. Dynamic rendering makes no automatic
     /// transitions: do this before presenting.
+    /// Presents a frame that was acquired and then dropped, so its image, semaphore and slot come
+    /// back. What it shows is undefined; the next frame draws over it.
+    fn recover_dropped(&self) -> Result<()> {
+        let Some((current, index)) = self.outstanding.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let target = self.targets.lock().unwrap()[index as usize];
+        let cmd = self.cmd_list_pool.acquire()?;
+        if let Some(rt) = self.render_targets.lock().unwrap().get_mut(target) {
+            // the dropped recording never ran, so whatever layout it noted is not the image's
+            let barrier = vk::ImageMemoryBarrier {
+                old_layout: vk::ImageLayout::UNDEFINED,
+                new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                image: rt.image,
+                subresource_range: COLOR_SUBRESOURCE,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                ..Default::default()
+            };
+            rt.layout = vk::ImageLayout::PRESENT_SRC_KHR;
+            unsafe {
+                self.inner.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+            }
+        }
+        unsafe {
+            self.inner
+                .device
+                .end_command_buffer(cmd)
+                .map_err(|e| GpuError::Backend(format!("end_command_buffer: {e}")))?;
+        }
+        let recreated = self
+            .swapchain
+            .end_frame(&BeginFrame::Image { current, index }, cmd)?;
+        self.pending_cmd.lock().unwrap()[current] = Some(cmd);
+        if recreated {
+            self.rebuild_targets();
+        }
+        Ok(())
+    }
+
     fn transition_to_present(&self, cmd: vk::CommandBuffer, target: TargetHandle) {
         let mut render_targets = self.render_targets.lock().unwrap();
         let Some(rt) = render_targets.get_mut(target) else {
@@ -129,12 +180,14 @@ impl Surface for VulkanSurface {
     type CommandList = VulkanCommandList;
 
     fn configure(&self, config: SurfaceConfig) -> Result<()> {
+        self.recover_dropped()?;
         self.swapchain.configure(config)?;
         self.rebuild_targets();
         Ok(())
     }
 
     fn resize(&self, width: u32, height: u32) -> Result<()> {
+        self.recover_dropped()?;
         self.swapchain.resize(width, height)?;
         self.rebuild_targets();
         Ok(())
@@ -152,6 +205,7 @@ impl Surface for VulkanSurface {
         if self.inner.lost.load(Ordering::Acquire) {
             return Err(GpuError::DeviceLost);
         }
+        self.recover_dropped()?;
         match self.swapchain.begin_frame()? {
             BeginFrame::Skip => Ok(Acquire::Skip),
             BeginFrame::Recreated => {
@@ -163,6 +217,7 @@ impl Surface for VulkanSurface {
                     self.cmd_list_pool.release(cmd);
                 }
                 let target = self.targets.lock().unwrap()[index as usize];
+                *self.outstanding.lock().unwrap() = Some((current, index));
                 Ok(Acquire::Frame(VulkanFrame {
                     state: BeginFrame::Image { current, index },
                     target,
@@ -190,6 +245,8 @@ impl Surface for VulkanSurface {
                 .map_err(|e| GpuError::Backend(format!("end_command_buffer: {e}")))?;
         }
 
+        // from here the frame is submitted or failed for good; either way not dropped
+        self.outstanding.lock().unwrap().take();
         let recreated = self.swapchain.end_frame(&frame.state, cmd)?;
         self.pending_cmd.lock().unwrap()[current] = Some(cmd);
         if recreated {
@@ -201,6 +258,8 @@ impl Surface for VulkanSurface {
 
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
+        // a dropped frame still holds an image and a signaled semaphore
+        let _ = self.recover_dropped();
         if self.swapchain.wait_idle().is_ok() {
             for cmd in self
                 .pending_cmd

@@ -276,13 +276,7 @@ impl Swapchain {
             Err(e) => return Err(map_surface_err(e)),
         };
 
-        unsafe {
-            self.inner
-                .device
-                .reset_fences(&[self.in_flight[current]])
-                .map_err(|e| GpuError::Backend(format!("reset_fences: {e}")))?;
-        }
-
+        // the fence is reset at submit, so a frame dropped before it leaves the slot signaled
         Ok(BeginFrame::Image { current, index })
     }
 
@@ -311,6 +305,10 @@ impl Swapchain {
         let serial = {
             let _queue = self.inner.queue_lock.lock().unwrap();
             unsafe {
+                self.inner
+                    .device
+                    .reset_fences(&[self.in_flight[current]])
+                    .map_err(|e| GpuError::Backend(format!("reset_fences: {e}")))?;
                 self.inner
                     .device
                     .queue_submit(self.inner.queue, &[submit_info], self.in_flight[current])
