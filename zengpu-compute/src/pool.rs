@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zengpu_hal::{
@@ -13,6 +13,19 @@ use zengpu_hal::{
 };
 
 use crate::DeviceArray;
+
+/// One pool allocation, shared by an array's clones. Freeing any of them ends it for all.
+#[derive(Debug, Clone)]
+pub(crate) struct Checkout {
+    id: u64,
+    live: Arc<AtomicBool>,
+}
+
+impl Checkout {
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+}
 
 /// Pooled [`DeviceArray`] allocator. Freed buffers return to a free list keyed by size class.
 pub struct BufferPool {
@@ -169,7 +182,10 @@ impl BufferPool {
             state.live_bytes = state.live_bytes.saturating_add(allocation_size);
         }
         let mut array = DeviceArray::with_allocation_size(buffer, shape, dtype, allocation_size);
-        array.pool_allocation = Some(identity);
+        array.pool_allocation = Some(Checkout {
+            id: identity,
+            live: Arc::new(AtomicBool::new(true)),
+        });
         Ok(array)
     }
 
@@ -189,12 +205,12 @@ impl BufferPool {
     /// Returns an error for a duplicate, stale, or foreign array.
     pub fn try_free(&self, array: DeviceArray) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let identity = array.pool_allocation.ok_or_else(|| {
+        let checkout = array.pool_allocation.ok_or_else(|| {
             UsageError::BindingMismatch("array was not allocated by this pool".into())
         })?;
         let Some(&(buffer, size)) = state
             .live
-            .get(&identity)
+            .get(&checkout.id)
             .filter(|(buffer, _)| *buffer == array.buffer)
         else {
             return Err(UsageError::BindingMismatch(
@@ -202,7 +218,8 @@ impl BufferPool {
             )
             .into());
         };
-        state.live.remove(&identity);
+        state.live.remove(&checkout.id);
+        checkout.live.store(false, Ordering::Release);
         state.live_bytes -= size;
         let keep = state
             .cached_bytes

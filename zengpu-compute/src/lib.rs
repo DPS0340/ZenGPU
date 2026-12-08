@@ -10,7 +10,7 @@ pub use elementwise::ElementwiseKernels;
 pub use ops::OpList;
 pub use pool::{BufferPool, BufferPoolStats};
 
-use pool::checked_len;
+use pool::{Checkout, checked_len};
 use zengpu_hal::{BufferHandle, DType, GpuDevice, Result, UsageError};
 
 /// Resident buffer plus shape/stride/dtype. No autograd or graph state (Laminax owns it).
@@ -21,7 +21,7 @@ pub struct DeviceArray {
     pub stride: Vec<u32>,
     pub dtype: DType,
     allocation_size: u64,
-    pub(crate) pool_allocation: Option<u64>,
+    pub(crate) pool_allocation: Option<Checkout>,
 }
 
 impl DeviceArray {
@@ -50,13 +50,19 @@ impl DeviceArray {
 
     /// Checks the array against its device buffer before a built-in kernel records it.
     ///
-    /// Rejects stale or foreign handles, overflowing shapes, unsupported strides, and metadata
-    /// beyond the buffer capacity.
+    /// Rejects arrays returned to their pool, stale or foreign handles, overflowing shapes,
+    /// unsupported strides, and metadata beyond the buffer capacity.
     ///
     /// # Errors
     ///
     /// Returns an error for each rejected case. On success, returns the element count.
     pub fn validate_contiguous(&self, device: &dyn GpuDevice) -> Result<u32> {
+        // a returned buffer may already hold another checkout's data
+        if !self.is_live() {
+            return Err(
+                UsageError::BindingMismatch("array was returned to its pool".into()).into(),
+            );
+        }
         let len = checked_len(&self.shape)?;
         if self.stride != contiguous_strides(&self.shape) {
             return Err(UsageError::BindingMismatch(
@@ -73,6 +79,10 @@ impl DeviceArray {
             .into());
         }
         Ok(len)
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.pool_allocation.as_ref().is_none_or(Checkout::is_live)
     }
 
     pub fn len(&self) -> u32 {

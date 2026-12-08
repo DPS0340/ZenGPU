@@ -112,9 +112,9 @@ impl ElementwiseKernels {
         let n = a.validate_contiguous(ops.pool().device())?;
         b.validate_contiguous(ops.pool().device())?;
         let out = ops.pool().alloc(a.shape.clone(), DType::F32)?;
-        ops.require_buffer(a.buffer, a.size_bytes());
-        ops.require_buffer(b.buffer, b.size_bytes());
-        ops.require_buffer(out.buffer, out.size_bytes());
+        ops.require_array(a);
+        ops.require_array(b);
+        ops.require_array(&out);
         ops.dispatch(
             self.add_pipeline,
             &[a.buffer.index(), b.buffer.index(), out.buffer.index()],
@@ -141,8 +141,8 @@ impl ElementwiseKernels {
         check_f32(a.dtype, "elementwise::relu")?;
         let n = a.validate_contiguous(ops.pool().device())?;
         let out = ops.pool().alloc(a.shape.clone(), DType::F32)?;
-        ops.require_buffer(a.buffer, a.size_bytes());
-        ops.require_buffer(out.buffer, out.size_bytes());
+        ops.require_array(a);
+        ops.require_array(&out);
         ops.dispatch(
             self.relu_pipeline,
             &[a.buffer.index(), out.buffer.index()],

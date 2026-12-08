@@ -1013,6 +1013,37 @@ mod devarray_elementwise_tests {
         kernels.destroy(&*cpu);
     }
 
+    /// A freed checkout ends for every clone and recording, even once its buffer is handed out
+    /// again to another array.
+    #[test]
+    fn a_freed_array_is_refused_after_its_buffer_is_reused() {
+        let cpu: Arc<dyn GpuDevice> = Arc::new(CpuDevice::new());
+        let kernels = ElementwiseKernels::new(&*cpu).unwrap();
+        register_cpu_kernels(cpu.as_any().downcast_ref::<CpuDevice>().unwrap(), &kernels);
+        let pool = BufferPool::new(cpu.clone());
+        let input = pool.alloc(vec![64], DType::F32).unwrap();
+        let alias = input.clone();
+        pool.free(input);
+        let taken = pool.alloc(vec![64], DType::F32).unwrap();
+        assert_eq!(taken.buffer, alias.buffer);
+        assert!(alias.validate_contiguous(&*cpu).is_err());
+
+        let mut ops = zengpu_compute::OpList::new(&pool);
+        let output = kernels.record_relu(&mut ops, &taken).unwrap();
+        let written = output.buffer;
+        pool.free(output);
+        let other = pool.alloc(vec![64], DType::F32).unwrap();
+        assert_eq!(other.buffer, written);
+        cpu.write_buffer(other.buffer, 0, &[9; 256]).unwrap();
+        assert!(ops.run(&*cpu).is_err());
+        assert!(ops.submit(&*cpu, 1).is_err());
+        assert_eq!(cpu.read_buffer(other.buffer, 0, 256).unwrap(), [9; 256]);
+        ops.clear();
+        pool.free(taken);
+        pool.free(other);
+        kernels.destroy(&*cpu);
+    }
+
     #[test]
     fn an_operation_list_cannot_run_on_another_device_with_matching_slots() {
         let first: Arc<dyn GpuDevice> = Arc::new(CpuDevice::new());
