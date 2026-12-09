@@ -32,11 +32,12 @@ use std::time::{Duration, Instant};
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, GpuAdapter,
-    GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget,
-    MemoryUsage, MmaShape, PipelineHandle, PipelineStats, PowerPreference, ReadSubmission, Result,
-    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
-    Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError, marker,
+    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Fence,
+    GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
+    HalCapabilities, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle, PipelineStats,
+    PowerPreference, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
+    ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
+    UsageError, marker,
 };
 
 mod hip_layout {
@@ -1322,6 +1323,16 @@ impl Drop for HipSubmission {
     }
 }
 
+struct HipFence {
+    event: Arc<OwnedEvent>,
+}
+
+impl GpuFence for HipFence {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 struct HipReadback {
     sub: HipSubmission,
     len: usize,
@@ -1893,6 +1904,32 @@ impl GpuDevice for HipDevice {
             }
         }
         Ok(())
+    }
+
+    fn signal_fence(&self) -> Result<Fence> {
+        self.core.activate()?;
+        let event = self.core.events.take(&self.core)?;
+        unsafe {
+            self.core.check(
+                hipEventRecord(event.raw, self.core.stream),
+                "hipEventRecord",
+            )?
+        };
+        Ok(Arc::new(HipFence { event }))
+    }
+
+    fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()> {
+        let fence = fence
+            .as_any()
+            .downcast_ref::<HipFence>()
+            .ok_or_else(|| binding_error("hip: wait_fence needs a fence from a HIP device"))?;
+        self.core.activate()?;
+        unsafe {
+            self.core.check(
+                hipStreamWaitEvent(self.core.stream, fence.event.raw, 0),
+                "hipStreamWaitEvent",
+            )
+        }
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
@@ -3706,6 +3743,60 @@ extern "C" __global__ void spin(unsigned int ticks) {
 
         dev.destroy_pipeline(pipeline);
         dev.destroy_shader(shader);
+    }
+
+    #[test]
+    fn fence_orders_work_across_devices() {
+        const SPIN: &str = r#"
+extern "C" __global__ void spin(unsigned int ticks) {
+    unsigned long long start = wall_clock64();
+    while (wall_clock64() - start < ticks) {}
+}
+"#;
+        let Some(inst) = try_instance() else { return };
+        let adapters = inst.enumerate_adapters();
+        if adapters.len() < 2 {
+            return;
+        }
+        let open = |i: usize| adapters[i].open(DeviceRequest::default()).unwrap();
+        let (a, b) = (open(0), open(1));
+        let pipes: Vec<_> = [&a, &b]
+            .iter()
+            .map(|dev| {
+                let shader = dev.create_shader(ShaderDesc::hip(SPIN)).unwrap();
+                let pipeline = dev
+                    .create_compute_pipeline(ComputePipelineDesc {
+                        shader,
+                        entry: "spin",
+                        block: [1, 1, 1],
+                    })
+                    .unwrap();
+                (shader, pipeline)
+            })
+            .collect();
+        let spin = |ticks| Bindings {
+            buffers: &[],
+            textures: &[],
+            images: &[],
+            scalars: from_ref(ticks),
+        };
+        let (long, short) = (Scalar::U32(30_000_000), Scalar::U32(0));
+
+        let slow = a.submit(0, pipes[0].1, spin(&long), [1, 1, 1]).unwrap();
+        let fence = a.signal_fence().unwrap();
+        b.wait_fence(fence.as_ref()).unwrap();
+        let t = Instant::now();
+        let after = b.submit(0, pipes[1].1, spin(&short), [1, 1, 1]).unwrap();
+        after.wait(Duration::MAX).unwrap();
+        let waited = t.elapsed();
+        assert_eq!(slow.poll().unwrap(), SubmissionStatus::Complete);
+        assert!(waited > Duration::from_millis(100), "{waited:?}");
+        drop(fence);
+
+        for (dev, (shader, pipeline)) in [&a, &b].iter().zip(pipes) {
+            dev.destroy_pipeline(pipeline);
+            dev.destroy_shader(shader);
+        }
     }
 
     /// Above 64 MiB with an odd tail, so staged transfers split into several chunks.
