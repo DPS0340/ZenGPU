@@ -740,6 +740,9 @@ fn accesses(mut list: Vec<(usize, bool)>) -> Vec<(usize, bool)> {
     out
 }
 
+type BufferTable = SlotMap<marker::Buffer, HipBuffer>;
+type PipelineTable = SlotMap<marker::Pipeline, HipPipeline>;
+
 struct HipCore {
     info: HipDeviceInfo,
     stream: HipStream,
@@ -898,14 +901,15 @@ impl HipCore {
         alloc::wait_for_frees(Duration::from_secs(5));
     }
 
-    fn launch(&self, op: &DispatchOp<'_>) -> Result<()> {
-        let pipe = {
-            let pipelines = lock(&self.pipelines)?;
-            pipelines
-                .get(op.pipeline)
-                .cloned()
-                .ok_or_else(|| stale(&pipelines, op.pipeline))?
-        };
+    fn launch(
+        &self,
+        pipelines: &PipelineTable,
+        buffers: &BufferTable,
+        op: &DispatchOp<'_>,
+    ) -> Result<()> {
+        let pipe = pipelines
+            .get(op.pipeline)
+            .ok_or_else(|| stale(pipelines, op.pipeline))?;
         if !op.bindings.textures.is_empty() || !op.bindings.images.is_empty() {
             return Err(GpuError::Unsupported(
                 "hip: compute-only backend has no texture or image bindings".into(),
@@ -937,15 +941,12 @@ impl HipCore {
 
         let mut storage = [0u64; MAX_PARAMS];
         let mut n = 0usize;
-        {
-            let buffers = lock(&self.buffers)?;
-            for &slot in op.bindings.buffers {
-                let buffer = buffers.get_by_slot_index(slot).ok_or_else(|| {
-                    binding_error(format!("hip: binding refers to unknown buffer slot {slot}"))
-                })?;
-                storage[n] = buffer.ptr as u64;
-                n += 1;
-            }
+        for &slot in op.bindings.buffers {
+            let buffer = buffers.get_by_slot_index(slot).ok_or_else(|| {
+                binding_error(format!("hip: binding refers to unknown buffer slot {slot}"))
+            })?;
+            storage[n] = buffer.ptr as u64;
+            n += 1;
         }
         for scalar in op.bindings.scalars {
             let bytes = match scalar {
@@ -983,21 +984,27 @@ impl HipCore {
         }
     }
 
-    fn enqueue_copy(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
+    fn enqueue_copy(&self, buffers: &BufferTable, copy: &BufferCopyOp) -> Result<()> {
+        let BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        } = *copy;
         if src == dst {
             return Err(binding_error(
                 "copy_buffer requires distinct source and destination buffers",
             ));
         }
-        let src_buf = self.buffer(src)?;
-        let dst_buf = self.buffer(dst)?;
+        let lookup = |handle| {
+            buffers
+                .get(handle)
+                .copied()
+                .ok_or_else(|| stale(buffers, handle))
+        };
+        let src_buf = lookup(src)?;
+        let dst_buf = lookup(dst)?;
         if !src_buf.usage.contains(BufferUsage::TRANSFER_SRC) {
             return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
                 resource: "source buffer",
@@ -1034,23 +1041,30 @@ impl HipCore {
         }
     }
 
-    /// Resources destroyed while the batch is in flight stay alive until it completes.
+    /// Resources destroyed while the batch is in flight stay alive until it completes. The tables
+    /// are locked once per batch.
     fn submit<T>(
         self: &Arc<Self>,
         cycle_id: u64,
         ops: &[T],
-        touched: impl Fn(&Self, &T, &mut Vec<(usize, bool)>),
-        enqueue: impl Fn(&Self, &T) -> Result<()>,
+        touched: impl Fn(&BufferTable, &T, &mut Vec<(usize, bool)>),
+        enqueue: impl Fn(&Self, &PipelineTable, &BufferTable, &T) -> Result<()>,
     ) -> Result<Submission> {
         if ops.is_empty() {
             return Ok(Box::new(CompletedSubmission::new(cycle_id)));
         }
         let mut list = Vec::new();
-        for op in ops {
-            touched(self, op, &mut list);
+        {
+            let buffers = lock(&self.buffers)?;
+            for op in ops {
+                touched(&buffers, op, &mut list);
+            }
         }
         let submission = self.record(cycle_id, Lane::Compute, None, &accesses(list), |core| {
-            ops.iter().try_for_each(|op| enqueue(core, op))
+            let pipelines = lock(&core.pipelines)?;
+            let buffers = lock(&core.buffers)?;
+            ops.iter()
+                .try_for_each(|op| enqueue(core, &pipelines, &buffers, op))
         })?;
         Ok(Box::new(submission))
     }
@@ -1064,10 +1078,7 @@ impl HipCore {
     }
 
     /// Dispatch bindings, all taken as written.
-    fn dispatch_touches(&self, op: &DispatchOp<'_>, out: &mut Vec<(usize, bool)>) {
-        let Ok(buffers) = self.buffers.lock() else {
-            return;
-        };
+    fn dispatch_touches(buffers: &BufferTable, op: &DispatchOp<'_>, out: &mut Vec<(usize, bool)>) {
         for &slot in op.bindings.buffers {
             if let Some(buffer) = buffers.get_by_slot_index(slot) {
                 out.push((buffer.ptr as usize, true));
@@ -2098,32 +2109,31 @@ impl GpuDevice for HipDevice {
     }
 
     fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        let touches = |core: &HipCore, op: &ComputeOp<'_>, out: &mut Vec<(usize, bool)>| match op {
-            ComputeOp::CopyBuffer(copy) => {
-                for (handle, written) in [(copy.src, false), (copy.dst, true)] {
-                    if let Ok(buffer) = core.buffer(handle) {
-                        out.push((buffer.ptr as usize, written));
+        let touches =
+            |buffers: &BufferTable, op: &ComputeOp<'_>, out: &mut Vec<(usize, bool)>| match op {
+                ComputeOp::CopyBuffer(copy) => {
+                    for (handle, written) in [(copy.src, false), (copy.dst, true)] {
+                        if let Some(buffer) = buffers.get(handle) {
+                            out.push((buffer.ptr as usize, written));
+                        }
                     }
                 }
-            }
-            ComputeOp::Dispatch(dispatch) => core.dispatch_touches(dispatch, out),
-            ComputeOp::DispatchIndirect(_) | ComputeOp::Timestamp { .. } => {}
-        };
-        self.core
-            .submit(cycle_id, ops, touches, |core, op| match op {
-                ComputeOp::CopyBuffer(copy) => core.enqueue_copy(
-                    copy.src,
-                    copy.src_offset,
-                    copy.dst,
-                    copy.dst_offset,
-                    copy.len,
-                ),
-                ComputeOp::Dispatch(dispatch) => core.launch(dispatch),
+                ComputeOp::Dispatch(dispatch) => HipCore::dispatch_touches(buffers, dispatch, out),
+                ComputeOp::DispatchIndirect(_) | ComputeOp::Timestamp { .. } => {}
+            };
+        self.core.submit(
+            cycle_id,
+            ops,
+            touches,
+            |core, pipelines, buffers, op| match op {
+                ComputeOp::CopyBuffer(copy) => core.enqueue_copy(buffers, copy),
+                ComputeOp::Dispatch(dispatch) => core.launch(pipelines, buffers, dispatch),
                 ComputeOp::Timestamp { .. } => Ok(()),
                 ComputeOp::DispatchIndirect(_) => Err(zengpu_hal::GpuError::Unsupported(
                     "hip: indirect dispatch".into(),
                 )),
-            })
+            },
+        )
     }
 
     fn submit_write_buffer(
