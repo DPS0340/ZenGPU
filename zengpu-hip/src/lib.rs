@@ -15,12 +15,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::any::Any;
-use std::hint::spin_loop;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::hash::{Hash, Hasher};
+use std::hint::spin_loop;
 use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -651,8 +651,53 @@ enum Lane {
     Download,
 }
 
-/// Destroyed when the last holder drops it.
-struct OwnedEvent(HipEvent);
+const EVENT_POOL_CAP: usize = 64;
+
+/// Idle events of one device, reused instead of created per submission.
+#[derive(Default)]
+struct EventPool(Mutex<Vec<HipEvent>>);
+
+// SAFETY: hipEvent_t is an opaque handle and HIP event calls are thread-safe.
+unsafe impl Send for EventPool {}
+unsafe impl Sync for EventPool {}
+
+impl EventPool {
+    /// Needs `core`, the owning device, current on the thread.
+    fn take(self: &Arc<Self>, core: &HipCore) -> Result<Arc<OwnedEvent>> {
+        let pooled = self.0.lock().ok().and_then(|mut idle| idle.pop());
+        let raw = match pooled {
+            Some(raw) => raw,
+            None => {
+                let mut raw: HipEvent = ptr::null_mut();
+                core.check(
+                    unsafe { hipEventCreateWithFlags(&mut raw, HIP_EVENT_DISABLE_TIMING) },
+                    "hipEventCreateWithFlags",
+                )?;
+                raw
+            }
+        };
+        Ok(Arc::new(OwnedEvent {
+            raw,
+            pool: Arc::clone(self),
+        }))
+    }
+}
+
+impl Drop for EventPool {
+    fn drop(&mut self) {
+        if let Ok(idle) = self.0.get_mut() {
+            for raw in idle.drain(..) {
+                unsafe { hipEventDestroy(raw) };
+            }
+        }
+    }
+}
+
+/// Back to its pool when the last holder drops it, if it has completed.
+struct OwnedEvent {
+    raw: HipEvent,
+    pool: Arc<EventPool>,
+}
 
 // SAFETY: hipEvent_t is an opaque handle and HIP event calls are thread-safe.
 unsafe impl Send for OwnedEvent {}
@@ -660,7 +705,14 @@ unsafe impl Sync for OwnedEvent {}
 
 impl Drop for OwnedEvent {
     fn drop(&mut self) {
-        unsafe { hipEventDestroy(self.0) };
+        if unsafe { hipEventQuery(self.raw) } == HIP_SUCCESS
+            && let Ok(mut idle) = self.pool.0.lock()
+            && idle.len() < EVENT_POOL_CAP
+        {
+            idle.push(self.raw);
+            return;
+        }
+        unsafe { hipEventDestroy(self.raw) };
     }
 }
 
@@ -704,6 +756,7 @@ struct HipCore {
     peer_staging: Mutex<Option<Option<PeerStaging>>>,
     /// Freed blocks, reused on this device's stream.
     block_cache: Mutex<BlockCache>,
+    events: Arc<EventPool>,
     pinned: Arc<PinnedPool>,
     allocated: AtomicU64,
     lost: AtomicBool,
@@ -759,7 +812,7 @@ impl HipCore {
             events
         };
         for event in events {
-            unsafe { self.check(hipEventSynchronize(event.0), "hipEventSynchronize")? };
+            unsafe { self.check(hipEventSynchronize(event.raw), "hipEventSynchronize")? };
         }
         Ok(())
     }
@@ -1045,15 +1098,8 @@ impl HipCore {
 
         let recorded = (|| {
             enqueue(self)?;
-            let mut raw: HipEvent = ptr::null_mut();
-            unsafe {
-                self.check(
-                    hipEventCreateWithFlags(&mut raw, HIP_EVENT_DISABLE_TIMING),
-                    "hipEventCreateWithFlags",
-                )?;
-            }
-            let event = Arc::new(OwnedEvent(raw));
-            unsafe { self.check(hipEventRecord(raw, stream), "hipEventRecord")? };
+            let event = self.events.take(self)?;
+            unsafe { self.check(hipEventRecord(event.raw, stream), "hipEventRecord")? };
             let mut lifetime = lock(&self.lifetime)?;
             for &(ptr, written) in touched {
                 let hazard = lifetime.hazards.entry(ptr).or_default();
@@ -1089,7 +1135,10 @@ impl HipCore {
         touched: &[(usize, bool)],
     ) -> Result<()> {
         let wait = |event: &OwnedEvent| unsafe {
-            self.check(hipStreamWaitEvent(stream, event.0, 0), "hipStreamWaitEvent")
+            self.check(
+                hipStreamWaitEvent(stream, event.raw, 0),
+                "hipStreamWaitEvent",
+            )
         };
         for &(ptr, written) in touched {
             let Some(hazard) = lifetime.hazards.get(&ptr) else {
@@ -1180,7 +1229,7 @@ struct HipSubmission {
 impl HipSubmission {
     fn query(&self) -> Result<SubmissionStatus> {
         let mut event = lock(&self.event)?;
-        let Some(raw) = event.as_ref().map(|e| e.0) else {
+        let Some(raw) = event.as_ref().map(|e| e.raw) else {
             return Ok(SubmissionStatus::Complete);
         };
         match unsafe { hipEventQuery(raw) } {
@@ -1223,7 +1272,7 @@ impl GpuSubmission for HipSubmission {
             }
             let event = lock(&self.event)?.clone();
             if let Some(event) = event {
-                let code = unsafe { hipEventSynchronize(event.0) };
+                let code = unsafe { hipEventSynchronize(event.raw) };
                 if code != HIP_SUCCESS && code != HIP_ERROR_NOT_READY {
                     self.core.check(code, "hipEventSynchronize")?;
                 }
@@ -1257,7 +1306,7 @@ impl Drop for HipSubmission {
         let Some(event) = event.take() else {
             return;
         };
-        unsafe { hipEventSynchronize(event.0) };
+        unsafe { hipEventSynchronize(event.raw) };
         self.core.release_in_flight();
     }
 }
@@ -1483,6 +1532,7 @@ impl GpuAdapter for HipAdapter {
                 block_cache: Mutex::new(BlockCache::new(
                     (self.dev_info.total_mem / 8).min(512 << 20),
                 )),
+                events: Arc::default(),
                 pinned: Arc::default(),
                 allocated: AtomicU64::new(0),
                 lost: AtomicBool::new(false),
