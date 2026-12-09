@@ -4254,6 +4254,92 @@ extern "C" __global__ void inc(unsigned int* data, unsigned int n) {
             device.destroy_shader(shader);
         }
 
+        const MANY_BUFFERS_ZSL: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+            push P { n: u32, k1: u32, k2: u32, k3: u32, k4: u32 }
+            @workgroup_size(64)
+            kernel many_buffers(a: device buffer<f32>, b: device buffer<f32>, c: device mut buffer<f32>, d: device mut buffer<f32>, value: device buffer<f32>, gate: device buffer<f32>, idx: device buffer<u32>, g: device buffer<u32>, h: device mut buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
+                let i = id.x
+                if i < p.n {
+                    let s = a[i] + 2.0 * b[i] + 4.0 * value[i] + 8.0 * gate[i]
+                    let k1 = g[i]
+                    let t = idx[i] + 2 * k1 + p.k1 + 2 * p.k2 + 4 * p.k3 + 8 * p.k4
+                    c[i] = s
+                    d[i] = f32(t)
+                    h[i] = value[i] * gate[i]
+                    out[i] = s + f32(t)
+                }
+            }
+        );
+
+        #[test]
+        fn zsl_ten_buffers_and_push_fields_shadowed_by_locals() {
+            let Some(device) = hip_device() else { return };
+            let pool = BufferPool::new(device.clone());
+            let (shader, entry) = MANY_BUFFERS_ZSL.create(&*device).unwrap();
+            let pipeline = device
+                .create_compute_pipeline(zengpu_hal::ComputePipelineDesc {
+                    shader,
+                    entry,
+                    block: [64, 1, 1],
+                })
+                .unwrap();
+            let n = 300u32;
+            let col = |k: f32| -> Vec<f32> { (0..n).map(|i| k * (i + 1) as f32).collect() };
+            let words = |k: u32| -> DeviceArray {
+                let array = pool.alloc(vec![n], DType::U32).unwrap();
+                let bytes: Vec<u8> = (0..n).flat_map(|i| (k * i).to_le_bytes()).collect();
+                pool.device().write_buffer(array.buffer, 0, &bytes).unwrap();
+                array
+            };
+            let a = upload(&pool, vec![n], &col(1.0));
+            let b = upload(&pool, vec![n], &col(10.0));
+            let c = pool.alloc(vec![n], DType::F32).unwrap();
+            let d = pool.alloc(vec![n], DType::F32).unwrap();
+            let value = upload(&pool, vec![n], &col(100.0));
+            let gate = upload(&pool, vec![n], &col(1000.0));
+            let idx = words(1);
+            let g = words(3);
+            let h = pool.alloc(vec![n], DType::F32).unwrap();
+            let out = pool.alloc(vec![n], DType::F32).unwrap();
+            let (k1, k2, k3, k4) = (1u32, 10, 100, 1000);
+            let mut ops = OpList::new(&pool);
+            ops.dispatch(
+                pipeline,
+                &[
+                    a.buffer.index(),
+                    b.buffer.index(),
+                    c.buffer.index(),
+                    d.buffer.index(),
+                    value.buffer.index(),
+                    gate.buffer.index(),
+                    idx.buffer.index(),
+                    g.buffer.index(),
+                    h.buffer.index(),
+                    out.buffer.index(),
+                ],
+                &[n, k1, k2, k3, k4].map(zengpu_hal::Scalar::U32),
+                [n.div_ceil(64), 1, 1],
+            );
+            ops.run(&*device).unwrap();
+            let (got_c, got_d) = (download(&*device, &c), download(&*device, &d));
+            let (got_h, got_out) = (download(&*device, &h), download(&*device, &out));
+            for i in 0..n as usize {
+                let x = (i + 1) as f32;
+                let s = x + 20.0 * x + 400.0 * x + 8000.0 * x;
+                let t = (i as u32 + 6 * i as u32 + k1 + 2 * k2 + 4 * k3 + 8 * k4) as f32;
+                assert_eq!(got_c[i], s, "c at {i}");
+                assert_eq!(got_d[i], t, "d at {i}");
+                assert_eq!(got_h[i], 100.0 * x * 1000.0 * x, "h at {i}");
+                assert_eq!(got_out[i], s + t, "out at {i}");
+            }
+            drop(ops);
+            for array in [a, b, c, d, value, gate, idx, g, h, out] {
+                pool.free(array);
+            }
+            device.destroy_pipeline(pipeline);
+            device.destroy_shader(shader);
+        }
+
         const TRIG_ZSL: zengpu_shader::ZslShader = zengpu_shader::zsl!(
             push P { len: u32 }
             @workgroup_size(64)
