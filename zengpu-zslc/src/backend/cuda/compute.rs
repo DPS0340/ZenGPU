@@ -292,7 +292,7 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
     for (i, (name, ty)) in scalars.iter().enumerate() {
         let comma = if i + 1 < scalars.len() { "," } else { "" };
         let cty = cuda_scalar(module.types.get(*ty))?;
-        let _ = writeln!(s, "    {cty} {name}{comma}");
+        let _ = writeln!(s, "    {cty} zsl_pc_{name}{comma}");
     }
 
     s.push_str(") {\n");
@@ -753,7 +753,7 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
             }
         }
         IrExpr::Local(n) => n.clone(),
-        IrExpr::ScalarParam(n) => n.clone(),
+        IrExpr::ScalarParam(n) => format!("zsl_pc_{n}"),
         IrExpr::BufferLoad { buf, index } => {
             let inner = format!("{}[{}]", buf, emit_expr(ctx, index)?);
             if ctx.bf16_buffers.contains(buf.as_str()) {
