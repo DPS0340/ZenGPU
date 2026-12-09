@@ -23,8 +23,8 @@ use std::{env, fs, io, process, ptr, slice};
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferHandle,
     BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, DType, DeviceRequest, DeviceType, GpuAdapter, GpuDevice, GpuError,
-    GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget, MmaShape,
+    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, GpuAdapter, GpuDevice,
+    GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget, MmaShape,
     PipelineHandle, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
     ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
     UsageError, marker,
@@ -2396,6 +2396,19 @@ impl GpuDevice for CudaDevice {
             });
         }
         caps
+    }
+
+    fn limits(&self) -> DeviceLimits {
+        let sms = self.shared.with_current(|| {
+            let mut dev: sys::CUdevice = 0;
+            // SAFETY: the context is current; writes one device ordinal.
+            cu(unsafe { sys::cuCtxGetDevice(&mut dev) })?;
+            device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+        });
+        DeviceLimits {
+            compute_units: sms.unwrap_or(0),
+            ..DeviceLimits::default()
+        }
     }
 
     fn memory_budget(&self) -> Option<MemoryBudget> {
