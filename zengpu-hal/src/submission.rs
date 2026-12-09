@@ -1,3 +1,5 @@
+use std::any::Any;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{GpuError, Result, UsageError};
@@ -31,6 +33,14 @@ pub trait GpuSubmission: Send + Sync {
 }
 
 pub type Submission = Box<dyn GpuSubmission>;
+
+/// A point on one device's compute queue that another device of the same backend can wait for on
+/// the GPU, without a host wait. From `GpuDevice::signal_fence`.
+pub trait GpuFence: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+pub type Fence = Arc<dyn GpuFence>;
 
 /// Point on an async queue's timeline, from `GpuDevice::submit_compute_async`. Copy. Only valid on
 /// the device that issued it. `COMPLETE` is reached from the start.

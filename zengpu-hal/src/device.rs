@@ -15,8 +15,8 @@ use crate::error::{GpuError, Result};
 use crate::handle::{BufferHandle, PipelineHandle, SamplerHandle, ShaderHandle, TextureHandle};
 use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget};
 use crate::submission::{
-    CompletedReadback, CompletedSubmission, QueueTicket, ReadSubmission, Submission,
-    SubmissionStatus,
+    CompletedReadback, CompletedSubmission, Fence, GpuFence, QueueTicket, ReadSubmission,
+    Submission, SubmissionStatus,
 };
 use crate::types::{BackendPreference, Features, Format};
 
@@ -181,6 +181,18 @@ pub trait GpuDevice: Send + Sync {
         _bytes: u64,
     ) -> Result<()> {
         Err(GpuError::Unsupported("peer device copy".into()))
+    }
+
+    /// Marks the end of the compute work queued so far. Transfers queued with `submit_write_buffer`
+    /// or `submit_read_buffer` are not covered. The default returns `GpuError::Unsupported`.
+    fn signal_fence(&self) -> Result<Fence> {
+        Err(GpuError::Unsupported("device fence".into()))
+    }
+
+    /// Makes compute work queued after this call wait on the GPU for `fence`, which may come from
+    /// another device of the same backend. The default returns `GpuError::Unsupported`.
+    fn wait_fence(&self, _fence: &dyn GpuFence) -> Result<()> {
+        Err(GpuError::Unsupported("device fence".into()))
     }
 
     /// A stale handle is a no-op.

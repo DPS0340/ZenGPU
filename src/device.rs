@@ -3,11 +3,11 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 use zengpu_hal::{
     BackendPreference, Bindings, BufferDesc, BufferHandle, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Format, FormatCaps,
-    GpuDevice, HalCapabilities, ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest,
-    MemoryBudget, PipelineHandle, PipelineStats, ReadSubmission, Result, SamplerDesc,
-    SamplerHandle, ShaderDesc, ShaderHandle, Submission, TextureDesc, TextureHandle, TextureRegion,
-    TextureWrite,
+    ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format, FormatCaps,
+    GpuDevice, GpuFence, HalCapabilities, ImageCodec, ImageCodecCaps, ImageDecodeRequest,
+    ImageEncodeRequest, MemoryBudget, PipelineHandle, PipelineStats, ReadSubmission, Result,
+    SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, TextureDesc, TextureHandle,
+    TextureRegion, TextureWrite,
 };
 
 impl Debug for Device {
@@ -474,6 +474,14 @@ impl GpuDevice for Device {
         bytes: u64,
     ) -> Result<()> {
         self.inner.copy_from_peer(dst, src_device, src, bytes)
+    }
+
+    fn signal_fence(&self) -> Result<Fence> {
+        self.inner.signal_fence()
+    }
+
+    fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()> {
+        self.inner.wait_fence(fence)
     }
 
     fn copy_texture_to_buffer(&self, texture: TextureHandle, buffer: BufferHandle) -> Result<()> {
