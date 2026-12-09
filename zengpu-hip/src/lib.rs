@@ -15,6 +15,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::any::Any;
+use std::hint::spin_loop;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::env;
@@ -108,10 +109,50 @@ const HIP_EVENT_DISABLE_TIMING: u32 = 2;
 const SPIN_BEFORE_SLEEP: Duration = Duration::from_micros(200);
 const POLL_SLEEP: Duration = Duration::from_micros(100);
 
-/// `hipDeviceScheduleBlockingSync`: waiting threads sleep in the OS instead of spinning.
-const HIP_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 4;
+/// An infinite wait polls this long before sleeping in `hipEventSynchronize`.
+const WAIT_SPIN: Duration = Duration::from_micros(200);
 
+/// `spin`, `yield` or `block` (default): how HIP waits for the device.
+pub const SYNC_ENV: &str = "ZENGPU_HIP_SYNC";
+/// Same as `ZENGPU_HIP_SYNC=spin`.
 pub const SPIN_WAIT_ENV: &str = "ZENGPU_HIP_SPIN_WAIT";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitMode {
+    Spin,
+    Yield,
+    Block,
+}
+
+impl WaitMode {
+    fn from_env() -> Self {
+        let Some(value) = env::var_os(SYNC_ENV) else {
+            return if env::var_os(SPIN_WAIT_ENV).is_some() {
+                WaitMode::Spin
+            } else {
+                WaitMode::Block
+            };
+        };
+        match value.to_str().map(str::trim) {
+            Some("spin") => WaitMode::Spin,
+            Some("yield") => WaitMode::Yield,
+            Some("block") => WaitMode::Block,
+            _ => {
+                log::warn!("hip: {SYNC_ENV}={value:?} is not spin, yield or block; using block");
+                WaitMode::Block
+            }
+        }
+    }
+
+    /// `hipDeviceScheduleSpin`, `hipDeviceScheduleYield`, `hipDeviceScheduleBlockingSync`.
+    fn device_flags(self) -> u32 {
+        match self {
+            WaitMode::Spin => 1,
+            WaitMode::Yield => 2,
+            WaitMode::Block => 4,
+        }
+    }
+}
 
 /// Parameter slots per launch, 8 bytes each. A 4-byte scalar uses the low half;
 /// `hipModuleLaunchKernel` reads exactly the declared size.
@@ -1173,6 +1214,13 @@ impl GpuSubmission for HipSubmission {
 
     fn wait(&self, timeout: Duration) -> Result<()> {
         if timeout == Duration::MAX {
+            let start = Instant::now();
+            while start.elapsed() < WAIT_SPIN {
+                if self.query()? == SubmissionStatus::Complete {
+                    return Ok(());
+                }
+                spin_loop();
+            }
             let event = lock(&self.event)?.clone();
             if let Some(event) = event {
                 let code = unsafe { hipEventSynchronize(event.0) };
@@ -1295,12 +1343,12 @@ impl HipInstance {
         )
         .map_err(with_hint)?;
 
-        if env::var_os(SPIN_WAIT_ENV).is_none() {
-            for ordinal in 0..count {
-                unsafe {
-                    if hipSetDevice(ordinal) == HIP_SUCCESS {
-                        let _ = hipSetDeviceFlags(HIP_DEVICE_SCHEDULE_BLOCKING_SYNC);
-                    }
+        let mode = WaitMode::from_env();
+        log::debug!("hip: wait mode {mode:?}");
+        for ordinal in 0..count {
+            unsafe {
+                if hipSetDevice(ordinal) == HIP_SUCCESS {
+                    let _ = hipSetDeviceFlags(mode.device_flags());
                 }
             }
         }

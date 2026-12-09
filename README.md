@@ -72,8 +72,9 @@ for consumer RDNA; `ZENGPU_HIP_P2P=1` or `0` overrides that.
 Set `DeviceRequest::pipeline_cache_path` to keep compiled HIP kernels in
 `<path>.hip/`: a kernel then loads in under a millisecond instead of the
 ~250 ms hipRTC takes.
-Waiting threads block rather than spin (`ZENGPU_HIP_SPIN_WAIT=1` restores
-HIP's spinning). Freed buffers are cached per device for reuse, and the
+Waiting threads poll for 200 us, then block rather than spin
+(`ZENGPU_HIP_SYNC=spin`, `yield` or `block` picks HIP's wait mode; `block` is
+the default). Freed buffers are cached per device for reuse, and the
 rest are released on a background thread, so destroying a buffer never
 waits for running kernels.
 
