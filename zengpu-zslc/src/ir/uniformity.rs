@@ -1,13 +1,19 @@
 //! Subgroup-uniformity check: subgroup ops, barriers, workgroup reductions and coop-matrix fragment
-//! ops need uniform control flow. Conservative: buffer and shared loads count as divergent. No
-//! dataflow or alias analysis.
+//! ops need uniform control flow. A buffer load is uniform when its index is and the kernel never
+//! writes that buffer; shared loads count as divergent. No dataflow or alias analysis.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::Entry;
-use crate::ir::node::{BuiltinFn, IrExpr, IrStmt};
+use crate::ir::node::{BuiltinFn, FragSrc, IrExpr, IrStmt};
 
-fn expr_is_uniform(expr: &IrExpr, locals: &HashMap<String, bool>) -> bool {
+struct Scope<'a> {
+    locals: HashMap<String, bool>,
+    written: HashSet<&'a str>,
+}
+
+fn expr_is_uniform(expr: &IrExpr, scope: &Scope<'_>) -> bool {
+    let locals = &scope.locals;
     match expr {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
@@ -15,26 +21,28 @@ fn expr_is_uniform(expr: &IrExpr, locals: &HashMap<String, bool>) -> bool {
         | IrExpr::ScalarParam(_)
         | IrExpr::GroupId(_)
         | IrExpr::Input(_) => true,
+        IrExpr::BufferLoad { buf, index } => {
+            !scope.written.contains(buf.as_str()) && expr_is_uniform(index, scope)
+        }
         IrExpr::GlobalId(_)
         | IrExpr::LocalId(_)
-        | IrExpr::BufferLoad { .. }
         | IrExpr::SharedLoad { .. }
         | IrExpr::FragLoad { .. } => false,
         IrExpr::Local(name) => locals.get(name).copied().unwrap_or(false),
         IrExpr::FieldAccess { base, .. } | IrExpr::Swizzle { base, .. } | IrExpr::Neg(base) => {
-            expr_is_uniform(base, locals)
+            expr_is_uniform(base, scope)
         }
         IrExpr::Binary { lhs, rhs, .. } => {
-            expr_is_uniform(lhs, locals) && expr_is_uniform(rhs, locals)
+            expr_is_uniform(lhs, scope) && expr_is_uniform(rhs, scope)
         }
         IrExpr::Construct { args, .. } | IrExpr::Builtin { args, .. } => {
-            args.iter().all(|arg| expr_is_uniform(arg, locals))
+            args.iter().all(|arg| expr_is_uniform(arg, scope))
         }
         IrExpr::Sample { .. } | IrExpr::SampleCompare { .. } | IrExpr::Texel { .. } => false,
         IrExpr::TexSize { .. } => true,
-        IrExpr::ArrayLit(elems) => elems.iter().all(|e| expr_is_uniform(e, locals)),
+        IrExpr::ArrayLit(elems) => elems.iter().all(|e| expr_is_uniform(e, scope)),
         IrExpr::Index { array, index } => {
-            locals.get(array).copied().unwrap_or(false) && expr_is_uniform(index, locals)
+            locals.get(array).copied().unwrap_or(false) && expr_is_uniform(index, scope)
         }
     }
 }
@@ -114,17 +122,42 @@ fn expr_contains_subgroup_collective(expr: &IrExpr) -> bool {
 }
 
 pub fn check_compute_uniformity(entry: &Entry) -> Result<(), String> {
-    let mut locals = HashMap::new();
-    check_stmts(&entry.body, &mut locals, false)
+    let mut written = HashSet::new();
+    written_buffers(&entry.body, &mut written);
+    let mut scope = Scope {
+        locals: HashMap::new(),
+        written,
+    };
+    check_stmts(&entry.body, &mut scope, false)
 }
 
-fn check_stmts(
-    stmts: &[IrStmt],
-    locals: &mut HashMap<String, bool>,
-    divergent: bool,
-) -> Result<(), String> {
+fn written_buffers<'a>(stmts: &'a [IrStmt], out: &mut HashSet<&'a str>) {
     for stmt in stmts {
-        check_stmt(stmt, locals, divergent)?;
+        match stmt {
+            IrStmt::AssignBuffer { buf, .. } | IrStmt::Atomic { buf, .. } => {
+                out.insert(buf);
+            }
+            IrStmt::FragStore {
+                src: FragSrc::Buffer(buf),
+                ..
+            } => {
+                out.insert(buf);
+            }
+            IrStmt::If { then, else_, .. } => {
+                written_buffers(then, out);
+                if let Some(e) = else_ {
+                    written_buffers(e, out);
+                }
+            }
+            IrStmt::For { body, .. } => written_buffers(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn check_stmts(stmts: &[IrStmt], scope: &mut Scope<'_>, divergent: bool) -> Result<(), String> {
+    for stmt in stmts {
+        check_stmt(stmt, scope, divergent)?;
     }
     Ok(())
 }
@@ -149,22 +182,18 @@ fn non_uniform_message(what: &str) -> String {
     )
 }
 
-fn check_stmt(
-    stmt: &IrStmt,
-    locals: &mut HashMap<String, bool>,
-    divergent: bool,
-) -> Result<(), String> {
+fn check_stmt(stmt: &IrStmt, scope: &mut Scope<'_>, divergent: bool) -> Result<(), String> {
     match stmt {
         IrStmt::Let { name, init } => {
             reject_if_divergent(init, divergent)?;
-            let uniform = !divergent && expr_is_uniform(init, locals);
-            locals.insert(name.clone(), uniform);
+            let uniform = !divergent && expr_is_uniform(init, scope);
+            scope.locals.insert(name.clone(), uniform);
             Ok(())
         }
         IrStmt::AssignLocal { name, value } => {
             reject_if_divergent(value, divergent)?;
-            let uniform = !divergent && expr_is_uniform(value, locals);
-            locals.insert(name.clone(), uniform);
+            let uniform = !divergent && expr_is_uniform(value, scope);
+            scope.locals.insert(name.clone(), uniform);
             Ok(())
         }
         IrStmt::FragStore {
@@ -190,7 +219,7 @@ fn check_stmt(
 
             // each invocation gets its own old value
             if let Some(old) = old {
-                locals.insert(old.clone(), false);
+                scope.locals.insert(old.clone(), false);
             }
             Ok(())
         }
@@ -207,20 +236,22 @@ fn check_stmt(
         IrStmt::Discard => Ok(()),
         IrStmt::If { cond, then, else_ } => {
             reject_if_divergent(cond, divergent)?;
-            let cond_uniform = expr_is_uniform(cond, locals);
+            let cond_uniform = expr_is_uniform(cond, scope);
             let inner_divergent = divergent || !cond_uniform;
-            check_stmts(then, locals, inner_divergent)?;
+            check_stmts(then, scope, inner_divergent)?;
             if let Some(else_block) = else_ {
-                check_stmts(else_block, locals, inner_divergent)?;
+                check_stmts(else_block, scope, inner_divergent)?;
             }
             Ok(())
         }
         IrStmt::For { var, lo, hi, body } => {
             reject_if_divergent(lo, divergent)?;
             reject_if_divergent(hi, divergent)?;
-            let bounds_uniform = expr_is_uniform(lo, locals) && expr_is_uniform(hi, locals);
-            locals.insert(var.clone(), !divergent && bounds_uniform);
-            check_stmts(body, locals, divergent || !bounds_uniform)
+            let bounds_uniform = expr_is_uniform(lo, scope) && expr_is_uniform(hi, scope);
+            scope
+                .locals
+                .insert(var.clone(), !divergent && bounds_uniform);
+            check_stmts(body, scope, divergent || !bounds_uniform)
         }
         IrStmt::Eval(expr) => reject_if_divergent(expr, divergent),
     }
@@ -448,5 +479,38 @@ mod tests {
         )
         .expect_err("loop inside a divergent if is divergent");
         assert!(err.contains("uniform"));
+    }
+
+    #[test]
+    fn barrier_under_uniform_buffer_load_bound() {
+        let kernel = |index: &str, extra: &str| {
+            format!(
+                r#"
+            @workgroup_size(64)
+            kernel k(meta: device buffer<u32>, out: device mut buffer<f32>, id: global_id) {{
+                let row = group_id().x
+                for j in 0..meta[{index}] {{
+                    barrier()
+                }}
+                {extra}
+                out[id.x] = 1.0
+            }}
+        "#
+            )
+        };
+        check(&kernel("row", "")).expect("uniform index into a read-only buffer");
+        check(&kernel("group_id().x * 2u32 + 1u32", "")).expect("uniform index expression");
+        let err = check(&kernel("local_id().x", "")).expect_err("per-thread index");
+        assert!(err.contains("uniform"));
+        let written = r#"
+            @workgroup_size(64)
+            kernel k(meta: device mut buffer<u32>, id: global_id) {
+                for j in 0..meta[group_id().x] {
+                    barrier()
+                }
+                meta[id.x] = 0u32
+            }
+        "#;
+        assert!(check(written).is_err(), "buffer the kernel writes");
     }
 }
