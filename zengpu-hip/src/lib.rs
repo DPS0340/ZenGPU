@@ -1517,10 +1517,17 @@ impl GpuAdapter for HipAdapter {
     fn open(&self, req: DeviceRequest) -> Result<Box<dyn GpuDevice>> {
         let ordinal = self.dev_info.ordinal;
         check(unsafe { hipSetDevice(ordinal) }, "hipSetDevice")?;
+        let (mut least, mut greatest) = (0, 0);
+        if unsafe { hipDeviceGetStreamPriorityRange(&mut least, &mut greatest) } != HIP_SUCCESS {
+            greatest = 0;
+        }
         let mut streams: [HipStream; 3] = [ptr::null_mut(); 3];
         for i in 0..streams.len() {
-            let rc = unsafe { hipStreamCreateWithFlags(&mut streams[i], HIP_STREAM_NON_BLOCKING) };
-            if let Err(e) = check(rc, "hipStreamCreateWithFlags") {
+            let priority = if i == 0 { greatest } else { 0 };
+            let rc = unsafe {
+                hipStreamCreateWithPriority(&mut streams[i], HIP_STREAM_NON_BLOCKING, priority)
+            };
+            if let Err(e) = check(rc, "hipStreamCreateWithPriority") {
                 for &made in &streams[..i] {
                     unsafe { hipStreamDestroy(made) };
                 }

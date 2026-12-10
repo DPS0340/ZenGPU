@@ -196,7 +196,8 @@ entry_points! {
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32, stream: HipStream) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipMemcpyPeer(dst: *mut c_void, dst_device: i32, src: *const c_void, src_device: i32, bytes: usize) -> HipError = HIP_ERROR_NOT_SUPPORTED;
-    fn hipStreamCreateWithFlags(stream: *mut HipStream, flags: u32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
+    fn hipStreamCreateWithPriority(stream: *mut HipStream, flags: u32, priority: i32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
+    fn hipDeviceGetStreamPriorityRange(least: *mut i32, greatest: *mut i32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipStreamDestroy(stream: HipStream) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipStreamSynchronize(stream: HipStream) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipEventCreateWithFlags(event: *mut HipEvent, flags: u32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
