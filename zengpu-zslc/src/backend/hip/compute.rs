@@ -1054,9 +1054,12 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 BuiltinFn::SubgroupBroadcast | BuiltinFn::SubgroupShuffle => {
                     format!("__shfl({}, (int)({}))", args_s[0], args_s[1])
                 }
-                BuiltinFn::SubgroupShuffleXor => {
-                    format!("__shfl_xor({}, (int)({}))", args_s[0], args_s[1])
-                }
+                BuiltinFn::SubgroupShuffleXor => match args.get(1) {
+                    Some(IrExpr::LitU32(m)) if *m < 32 => {
+                        format!("__shfl_xor({}, (int)({m}u), 32)", args_s[0])
+                    }
+                    _ => format!("__shfl_xor({}, (int)({}))", args_s[0], args_s[1]),
+                },
                 BuiltinFn::SubgroupShuffleUp => {
                     format!("__shfl_up({}, (unsigned int)({}))", args_s[0], args_s[1])
                 }
