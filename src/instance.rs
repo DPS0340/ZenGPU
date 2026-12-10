@@ -1,4 +1,4 @@
-use zengpu_hal::{AdapterRequest, BackendPreference, GpuInstance};
+use zengpu_hal::{AdapterRequest, BackendPreference, GpuInstance, WaitPolicy};
 
 use crate::adapter::Adapter;
 
@@ -24,6 +24,7 @@ impl Instance {
     pub fn builder() -> InstanceBuilder {
         InstanceBuilder {
             backends: Vec::new(),
+            wait: WaitPolicy::default(),
         }
     }
 
@@ -68,9 +69,16 @@ impl Instance {
 /// ```
 pub struct InstanceBuilder {
     backends: Vec<Box<dyn GpuInstance>>,
+    wait: WaitPolicy,
 }
 
 impl InstanceBuilder {
+    /// How backends added after this wait for device work. Backends without a choice ignore it.
+    pub fn wait(mut self, wait: WaitPolicy) -> Self {
+        self.wait = wait;
+        self
+    }
+
     /// Adds Vulkan with surface and swapchain extensions.
     ///
     /// # Errors
@@ -135,7 +143,7 @@ impl InstanceBuilder {
     #[cfg(feature = "cuda")]
     pub fn cuda(mut self) -> Self {
         self.backends
-            .push(Box::new(zengpu_cuda::CudaInstance::new()));
+            .push(Box::new(zengpu_cuda::CudaInstance::with_wait(self.wait)));
         self
     }
 
@@ -154,7 +162,7 @@ impl InstanceBuilder {
     /// Returns an error if the HIP runtime is absent or fails to initialize.
     #[cfg(feature = "hip")]
     pub fn hip(mut self) -> zengpu_hal::Result<Self> {
-        let inst = zengpu_hip::HipInstance::new()?;
+        let inst = zengpu_hip::HipInstance::with_wait(self.wait)?;
         self.backends.push(Box::new(inst));
         Ok(self)
     }
@@ -162,7 +170,7 @@ impl InstanceBuilder {
     /// Add HIP if available, otherwise `self` unchanged.
     #[cfg(feature = "hip")]
     pub fn try_hip(self) -> Result<Self, Self> {
-        match zengpu_hip::HipInstance::new() {
+        match zengpu_hip::HipInstance::with_wait(self.wait) {
             Ok(inst) => {
                 let mut s = self;
                 s.backends.push(Box::new(inst));
