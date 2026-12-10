@@ -32,6 +32,8 @@ pub(crate) const CUDA_ERROR_CONTEXT_IS_DESTROYED: CUresult = 709;
 pub(crate) const CUDA_ERROR_LAUNCH_FAILED: CUresult = 719;
 pub(crate) const CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE: CUresult = 720;
 
+pub(crate) const CU_CTX_SCHED_SPIN: u32 = 1;
+pub(crate) const CU_CTX_SCHED_YIELD: u32 = 2;
 pub(crate) const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 4;
 pub(crate) const CU_STREAM_NON_BLOCKING: u32 = 1;
 pub(crate) const CU_EVENT_DISABLE_TIMING: u32 = 2;

@@ -27,7 +27,7 @@ use zengpu_hal::{
     GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget, MmaShape,
     PipelineHandle, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
     ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
-    UsageError, marker,
+    UsageError, WaitPolicy, marker,
 };
 
 use error::cu;
@@ -443,10 +443,16 @@ fn device_attribute(dev: sys::CUdevice, attrib: u32) -> Result<u32> {
 /// `enumerate_adapters` returns empty.
 pub struct CudaInstance {
     initialized: bool,
+    wait: WaitPolicy,
 }
 
 impl CudaInstance {
     pub fn new() -> Self {
+        Self::with_wait(WaitPolicy::default())
+    }
+
+    /// [`CudaInstance::new`] whose device contexts wait the way `wait` says.
+    pub fn with_wait(wait: WaitPolicy) -> Self {
         // SAFETY: no pointers; safe to call more than once.
         let initialized = match cu(unsafe { sys::cuInit(0) }) {
             Ok(()) => true,
@@ -455,7 +461,7 @@ impl CudaInstance {
                 false
             }
         };
-        Self { initialized }
+        Self { initialized, wait }
     }
 }
 
@@ -482,7 +488,11 @@ impl GpuInstance for CudaInstance {
                         device_type: DeviceType::Discrete,
                         backend: BackendPreference::Cuda,
                     };
-                    Box::new(CudaAdapter { dev, info }) as Box<dyn GpuAdapter>
+                    Box::new(CudaAdapter {
+                        dev,
+                        info,
+                        wait: self.wait,
+                    }) as Box<dyn GpuAdapter>
                 })
                 .collect(),
             Err(e) => {
@@ -501,6 +511,7 @@ impl GpuInstance for CudaInstance {
 pub struct CudaAdapter {
     dev: sys::CUdevice,
     info: AdapterInfo,
+    wait: WaitPolicy,
 }
 
 impl GpuAdapter for CudaAdapter {
@@ -520,7 +531,7 @@ impl GpuAdapter for CudaAdapter {
         let mut raw_ctx: sys::CUcontext = ptr::null_mut();
         // SAFETY: writes one context, which the driver also makes current on this thread.
         cu(unsafe {
-            sys::cuCtxCreate_v2(&mut raw_ctx, sys::CU_CTX_SCHED_BLOCKING_SYNC, self.dev)
+            sys::cuCtxCreate_v2(&mut raw_ctx, schedule_flags(self.wait), self.dev)
         })?;
         let mut streams = [ptr::null_mut(); 3];
         let created = streams.iter_mut().try_for_each(|stream| {
@@ -697,8 +708,17 @@ fn copy_host(dst: &mut [u8], src: &[u8]) {
     });
 }
 
-/// Spin on `cuEventQuery` until `ev` completes. Not `cuEventSynchronize`: the context uses
-/// blocking-sync scheduling, which adds an OS sleep to every wait. Context must be current.
+/// `CU_CTX_SCHED_SPIN`, `CU_CTX_SCHED_YIELD`, `CU_CTX_SCHED_BLOCKING_SYNC`.
+fn schedule_flags(wait: WaitPolicy) -> u32 {
+    match wait {
+        WaitPolicy::Spin => sys::CU_CTX_SCHED_SPIN,
+        WaitPolicy::Yield => sys::CU_CTX_SCHED_YIELD,
+        _ => sys::CU_CTX_SCHED_BLOCKING_SYNC,
+    }
+}
+
+/// Spin on `cuEventQuery` until `ev` completes. Not `cuEventSynchronize`: under blocking-sync
+/// scheduling that adds an OS sleep to every wait. Context must be current.
 fn wait_event(ev: sys::CUevent) -> Result<()> {
     loop {
         // SAFETY: `ev` is a live event owned by the caller's pool or staging buffers.
