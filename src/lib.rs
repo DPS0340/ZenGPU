@@ -90,7 +90,7 @@ pub use zengpu_vulkan as vulkan;
 #[cfg(feature = "cpu")]
 pub use zengpu_cpu as cpu;
 
-/// Device arrays, pooled allocation, and elementwise kernels.
+/// Device arrays, pooled allocation, elementwise ops and ZSL kernels for small ops.
 #[cfg(feature = "compute")]
 pub use zengpu_compute as compute;
 
