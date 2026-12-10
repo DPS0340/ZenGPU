@@ -1138,6 +1138,18 @@ impl HipCore {
         }
     }
 
+    /// Lane for a write to `ptr`: compute while queued compute work still
+    /// touches it, so the upload stream never sits blocked on compute.
+    fn write_lane(&self, ptr: usize) -> Result<Lane> {
+        let lifetime = lock(&self.lifetime)?;
+        let busy = lifetime
+            .hazards
+            .get(&ptr)
+            .and_then(|h| h.last_access[Lane::Compute as usize].as_ref())
+            .is_some_and(|e| unsafe { hipEventQuery(e.raw) } == HIP_ERROR_NOT_READY);
+        Ok(if busy { Lane::Compute } else { Lane::Upload })
+    }
+
     /// A write waits for every lane's last access, a read only for the last write.
     fn wait_hazards(
         &self,
@@ -2196,9 +2208,11 @@ impl GpuDevice for HipDevice {
         let lease = self.core.pinned.lease(data.len())?;
         let staging = lease.ptr();
         let touched = [(buf.ptr as usize, true)];
+        let lane = self.core.write_lane(buf.ptr as usize)?;
         let sub = self
             .core
-            .record(cycle_id, Lane::Upload, Some(lease), &touched, |core| {
+            .record(cycle_id, lane, Some(lease), &touched, |core| {
+                let stream = core.lane_stream(lane);
                 for (i, chunk) in data.chunks(STAGE_CHUNK).enumerate() {
                     let at = i * STAGE_CHUNK;
                     unsafe {
@@ -2211,7 +2225,7 @@ impl GpuDevice for HipDevice {
                                 src as *const c_void,
                                 chunk.len(),
                                 buf.copy_kind(HIP_MEMCPY_H2D),
-                                core.upload,
+                                stream,
                             ),
                             "hipMemcpyAsync H→D",
                         )?;
