@@ -54,5 +54,5 @@ pub use handle::{
 };
 pub use types::{
     BackendPreference, BufferUsage, DType, Features, Format, IndexFormat, MemoryUsage,
-    PowerPreference, PresentMode, Rect, TextureUsage, Viewport,
+    PowerPreference, PresentMode, Rect, TextureUsage, Viewport, WaitPolicy,
 };

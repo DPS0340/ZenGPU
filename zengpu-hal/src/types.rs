@@ -23,6 +23,20 @@ pub enum BackendPreference {
     OpenGl,
 }
 
+/// How the host waits for device work. Backends without a choice ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum WaitPolicy {
+    /// Busy-poll. Lowest wake latency, keeps a core busy.
+    Spin,
+    /// Poll and give the core away between polls. Close to `Spin` latency, other threads still
+    /// run on that core.
+    Yield,
+    /// Sleep until the device signals. Least CPU, slowest wake.
+    #[default]
+    Block,
+}
+
 /// Used by `Auto` selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PowerPreference {
