@@ -372,7 +372,12 @@ fn stmts(list: &mut [IrStmt], map: &HashMap<String, String>) {
                 index,
                 value,
             }
-            | IrStmt::AssignShared { name, index, value } => {
+            | IrStmt::AssignShared { name, index, value }
+            | IrStmt::AssignIndex {
+                array: name,
+                index,
+                value,
+            } => {
                 rename(name, map);
                 expr(index, map);
                 expr(value, map);

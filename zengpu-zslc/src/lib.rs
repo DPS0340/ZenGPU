@@ -1841,6 +1841,104 @@ int main() {{
         hip_proof("byte_perm", &harness);
     }
 
+    const PRIVATE_ARRAY: &str = r#"
+        push P { n: u32 }
+        @workgroup_size(64)
+        kernel slots(src: device buffer<f32>, idx: device buffer<u32>, out: device mut buffer<f32>, cnt: device mut buffer<i32>, p: P, id: global_id) {
+            let acc: array<f32, 8>
+            let hits: array<i32, 8>
+            let i = id.x
+            if i < p.n {
+                for k in 0..16 {
+                    let s = idx[i * 16 + k] % 8
+                    acc[s] = acc[s] + src[i * 16 + k]
+                    hits[s] = hits[s] + 1
+                }
+                for s in 0..8 {
+                    out[i * 8 + s] = acc[s] * f32(s + 1)
+                    cnt[i * 8 + s] = hits[s]
+                }
+            }
+        }
+    "#;
+
+    #[test]
+    fn private_arrays_lower_everywhere_and_reject_misuse() {
+        let module = parse_compute(PRIVATE_ARRAY).expect("parse private arrays");
+        let hip_source = hip::lower_compute(&module).expect("HIP").source;
+        let cuda_source = cuda::lower_compute(&module).expect("CUDA").source;
+        let msl_source = msl::lower_compute(&module).expect("MSL").source;
+        for source in [&hip_source, &cuda_source, &msl_source] {
+            assert!(source.contains("float acc[8] = {};"), "{source}");
+            assert!(source.contains("int hits[8] = {};"), "{source}");
+        }
+        validate(&spirv::lower_compute(&module).expect("SPIR-V"));
+        for (body, what) in [
+            ("let a: array<f32, 4>\n o[0] = a", "bare array"),
+            ("let a: array<f32, 4> = 0.0", "initializer"),
+            ("let a: array<f16, 4>", "element type"),
+            ("let a: array<f32, 0>", "zero length"),
+            ("let a: array<f32, 4>\n a[0] = 1u", "element mismatch"),
+            ("let a: array<f32, 4>\n o[0] = a[i32(1u)]", "signed index"),
+        ] {
+            let src =
+                format!("@workgroup_size(1)\nkernel k(o: device mut buffer<f32>) {{ {body} }}");
+            assert!(parse_compute(&src).is_err(), "{what} must not parse");
+        }
+    }
+
+    #[test]
+    fn private_array_hip_matches_reference_when_gpu_present() {
+        let module = parse_compute(PRIVATE_ARRAY).expect("parse private arrays");
+        let shader = hip::lower_compute(&module).expect("lower private arrays to HIP");
+        let harness = format!(
+            r#"
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <vector>
+{}
+int main() {{
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {{ std::puts("SKIP_NO_HIP_GPU"); return 0; }}
+    const unsigned N = 4096;
+    std::vector<float> src(N * 16), out(N * 8, -1.0f), ref(N * 8, 0.0f);
+    std::vector<unsigned> idx(N * 16);
+    std::vector<int> cnt(N * 8, -1), refc(N * 8, 0);
+    unsigned s = 12345u;
+    for (unsigned j = 0; j < N * 16; ++j) {{
+        s = s * 1664525u + 1013904223u;
+        idx[j] = s >> 8;
+        src[j] = (float)((s >> 4) % 1000u) * 0.125f;
+    }}
+    for (unsigned i = 0; i < N; ++i) {{
+        float acc[8] = {{}};
+        for (unsigned k = 0; k < 16; ++k) {{
+            unsigned b = idx[i * 16 + k] % 8u;
+            acc[b] = acc[b] + src[i * 16 + k];
+            refc[i * 8 + b] += 1;
+        }}
+        for (unsigned b = 0; b < 8; ++b) ref[i * 8 + b] = acc[b] * (float)(b + 1);
+    }}
+    float *dsrc, *dout; unsigned *didx; int *dcnt;
+    hipMalloc(&dsrc, src.size() * 4); hipMalloc(&didx, idx.size() * 4);
+    hipMalloc(&dout, out.size() * 4); hipMalloc(&dcnt, cnt.size() * 4);
+    hipMemcpy(dsrc, src.data(), src.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(didx, idx.data(), idx.size() * 4, hipMemcpyHostToDevice);
+    zsl_slots<<<dim3(N / 64), dim3(64)>>>(dsrc, didx, dout, dcnt, N);
+    if (hipDeviceSynchronize() != hipSuccess) return 3;
+    hipMemcpy(out.data(), dout, out.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(cnt.data(), dcnt, cnt.size() * 4, hipMemcpyDeviceToHost);
+    unsigned bad = 0;
+    for (unsigned j = 0; j < N * 8; ++j) bad += out[j] != ref[j] || cnt[j] != refc[j];
+    std::printf("PRIVATE_ARRAY mismatches=%u\n", bad);
+    return bad == 0 ? 0 : 4;
+}}
+"#,
+            shader.source
+        );
+        hip_proof("private_array", &harness);
+    }
+
     const PACKED: &str = r#"
         @workgroup_size(64)
         kernel packed(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, f: device buffer<f32>, o1: device mut buffer<u32>, o2: device mut buffer<u32>, o3: device mut buffer<u32>, o4: device mut buffer<u32>, o5: device mut buffer<u32>, o6: device mut buffer<u32>, o7: device mut buffer<u32>, o8: device mut buffer<u32>, of: device mut buffer<f32>, id: global_id) {

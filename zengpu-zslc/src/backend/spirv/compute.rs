@@ -51,8 +51,8 @@ use crate::ir::node::{
 };
 use crate::ir::typeck::frag_parts;
 use crate::ir::typeck::{
-    StorageElem, i8_type, storage_byte_size, storage_elem, storage_value_type, u8_type,
-    u32_vec_lanes,
+    StorageElem, i8_type, private_array, storage_byte_size, storage_elem, storage_value_type,
+    u8_type, u32_vec_lanes,
 };
 use crate::ir::types::TypeId;
 use crate::ir::validate::check_uniformity;
@@ -522,6 +522,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
     let mut ptr_func_uvec4 = Id(0);
 
     let mut locals: HashMap<String, LocalVar> = HashMap::new();
+    let mut arrays: HashMap<String, PrivateArray> = HashMap::new();
     let mut coop = Coop::default();
     for (name, ty_id) in &entry.locals {
         let sty = *ty_id;
@@ -539,13 +540,15 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
             );
             continue;
         }
-        let (ptr_ty_slot, spv_elem) = if sty == u32_id {
+        let array = private_array(&types, sty);
+        let base = array.map_or(sty, |(elem, _)| elem);
+        let (ptr_ty_slot, spv_elem) = if base == u32_id {
             (&mut ptr_func_u32, t_u32)
-        } else if sty == i32_id {
+        } else if base == i32_id {
             (&mut ptr_func_i32, t_i32)
-        } else if sty == u64_id {
+        } else if base == u64_id {
             (&mut ptr_func_u64, t_u64)
-        } else if sty == f32_id {
+        } else if base == f32_id {
             (&mut ptr_func_f32, t_f32)
         } else if sty == u32x4_id || u32_vec_lanes(&types, sty) == Some(4) {
             (&mut ptr_func_uvec4, t_uvec4)
@@ -556,6 +559,30 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         };
         if *ptr_ty_slot == Id(0) {
             *ptr_ty_slot = spv.type_pointer(sc::FUNCTION, spv_elem);
+        }
+        if let Some((elem, len)) = array {
+            let len_id = spv.constant_u32(t_u32, len);
+            let arr_ty = spv.type_array(spv_elem, len_id);
+            let ptr_ty = spv.type_pointer_global(sc::FUNCTION, arr_ty);
+            let ptr = spv.op_variable(ptr_ty, sc::FUNCTION);
+            arrays.insert(
+                name.clone(),
+                PrivateArray {
+                    elem,
+                    elem_spv: spv_elem,
+                    elem_ptr: *ptr_ty_slot,
+                    zero: spv.constant_null(arr_ty),
+                },
+            );
+            locals.insert(
+                name.clone(),
+                LocalVar {
+                    ptr,
+                    ty: sty,
+                    ptr_ty,
+                },
+            );
+            continue;
         }
         let ptr = spv.op_variable(*ptr_ty_slot, sc::FUNCTION);
         locals.insert(
@@ -623,6 +650,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         local_size,
         const_0_u32,
         locals,
+        arrays,
         coop,
         types: types.clone(),
         t_ptr_pc_u32,
@@ -708,6 +736,15 @@ struct Val {
     ty: TypeId,
 }
 
+/// A private `array<T, N>` local in Function storage.
+#[derive(Clone, Copy)]
+struct PrivateArray {
+    elem: TypeId,
+    elem_spv: Id,
+    elem_ptr: Id,
+    zero: Id,
+}
+
 struct LocalVar {
     ptr: Id,
     ty: TypeId,
@@ -759,6 +796,7 @@ struct LowerCtx<'a> {
     local_size: [u32; 3],
     const_0_u32: Id,
     locals: HashMap<String, LocalVar>,
+    arrays: HashMap<String, PrivateArray>,
     coop: Coop,
     /// Type arena clone: fragment accumulator types are interned during lowering.
     types: TypeArena,
@@ -768,6 +806,18 @@ struct LowerCtx<'a> {
 }
 
 impl LowerCtx<'_> {
+    fn array_element(&mut self, array: &str, index: &IrExpr) -> Result<Id, String> {
+        let elem_ptr = self
+            .arrays
+            .get(array)
+            .ok_or_else(|| format!("ZSL: `{array}` is not a private array"))?
+            .elem_ptr;
+        let base = self.locals[array].ptr;
+        let idx = lower_expr(self, index)?;
+        let idx = coerce(self, idx, self.u32_id);
+        Ok(self.spv.op_access_chain(elem_ptr, base, &[idx]))
+    }
+
     fn spv_ty(&self, tid: TypeId) -> Id {
         if tid == self.u32_id {
             self.t_u32
@@ -843,6 +893,10 @@ fn lower_stmt(ctx: &mut LowerCtx<'_>, stmt: &IrStmt) -> Result<(), String> {
                 .get(name)
                 .ok_or_else(|| format!("ZSL: undeclared local `{name}`"))?
                 .ptr;
+            if let Some(array) = ctx.arrays.get(name).copied() {
+                ctx.spv.op_store(ptr, array.zero);
+                return Ok(());
+            }
             if frag_parts(&ctx.types, sty).is_some() {
                 let id = ctx.frag_value_or_zero(init, sty)?;
                 ctx.spv.op_store(ptr, id);
@@ -1022,6 +1076,19 @@ fn lower_stmt(ctx: &mut LowerCtx<'_>, stmt: &IrStmt) -> Result<(), String> {
             }
             let texel = ctx.spv.op_composite_construct(ty.t_vec4, &lanes);
             ctx.spv.op_image_write(handle, coord, texel);
+            Ok(())
+        }
+
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => {
+            let ptr = ctx.array_element(array, index)?;
+            let elem = ctx.arrays[array].elem;
+            let rhs = lower_expr(ctx, value)?;
+            let rhs = coerce(ctx, rhs, elem);
+            ctx.spv.op_store(ptr, rhs);
             Ok(())
         }
 
@@ -1350,12 +1417,18 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &IrExpr) -> Result<Val, String> {
             Ok(Val { id, ty: *ty })
         }
 
+        IrExpr::Index { array, index } => {
+            let ptr = ctx.array_element(array, index)?;
+            let PrivateArray { elem, elem_spv, .. } = ctx.arrays[array];
+            let id = ctx.spv.op_load(elem_spv, ptr);
+            Ok(Val { id, ty: elem })
+        }
+
         IrExpr::Input(_)
         | IrExpr::Swizzle { .. }
         | IrExpr::Sample { .. }
         | IrExpr::SampleCompare { .. }
         | IrExpr::ArrayLit(_)
-        | IrExpr::Index { .. }
         | IrExpr::Construct { .. } => {
             Err("ZSL: vector/graphics expression not supported in compute shaders".to_string())
         }

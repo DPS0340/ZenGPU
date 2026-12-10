@@ -227,6 +227,20 @@ fn check_stmt(stmt: &IrStmt, scope: &mut Scope<'_>, divergent: bool) -> Result<(
             reject_if_divergent(index, divergent)?;
             reject_if_divergent(value, divergent)
         }
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => {
+            reject_if_divergent(index, divergent)?;
+            reject_if_divergent(value, divergent)?;
+            let uniform = !divergent
+                && scope.locals.get(array).copied().unwrap_or(false)
+                && expr_is_uniform(index, scope)
+                && expr_is_uniform(value, scope);
+            scope.locals.insert(array.clone(), uniform);
+            Ok(())
+        }
         IrStmt::ImageStore { args, .. } => args
             .iter()
             .try_for_each(|arg| reject_if_divergent(arg, divergent)),

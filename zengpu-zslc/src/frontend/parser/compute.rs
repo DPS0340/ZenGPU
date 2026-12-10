@@ -1,6 +1,9 @@
 use super::*;
 use crate::ir::Occupancy;
 
+/// Largest private array, in elements.
+const MAX_PRIVATE_ARRAY: u64 = 1024;
+
 impl<'a> Parser<'a> {
     pub(super) fn parse_shader(&mut self) -> Result<Shader, ParseError> {
         if self.eat_kw("module") {
@@ -585,9 +588,29 @@ impl<'a> Parser<'a> {
                         value: rhs,
                     }
                 }
+                IrExpr::Index { array, index } => {
+                    let elem = ctx
+                        .locals
+                        .get(&array)
+                        .and_then(|&t| private_array(&self.types, t));
+                    let Some((elem, _)) = elem else {
+                        return self.err(format!("`{array}` is not a private array"));
+                    };
+                    if type_of_compute_expr(&rhs, &ctx.type_ctx(), &mut self.types) != elem {
+                        return self.err(format!(
+                            "assignment to `{array}` has a different element type"
+                        ));
+                    }
+                    IrStmt::AssignIndex {
+                        array,
+                        index: *index,
+                        value: rhs,
+                    }
+                }
                 _ => {
-                    return self
-                        .err("invalid assignment target; use a local, buffer[i], or shared[i]");
+                    return self.err(
+                        "invalid assignment target; use a local, buffer[i], shared[i] or array[i]",
+                    );
                 }
             };
             Ok(vec![stmt])
@@ -758,6 +781,16 @@ impl<'a> Parser<'a> {
         }
         let annot = if !self.eat(&Tok::Colon) {
             None
+        } else if self.eat_kw("array") {
+            let ty = self.parse_private_array_type()?;
+            if self.peek() == Some(&Tok::Eq) {
+                return self.err("private arrays start zeroed; assign elements after the `let`");
+            }
+            let name = ctx.declare(name, ty);
+            return Ok(IrStmt::Let {
+                name,
+                init: IrExpr::ArrayLit(Vec::new()),
+            });
         } else if self.at_kw("frag") {
             Some(self.parse_frag_type()?)
         } else if self.at_kw("u32x2") || self.at_kw("u32x4") {
@@ -822,6 +855,35 @@ impl<'a> Parser<'a> {
         };
         let name = ctx.declare(name, ty);
         Ok(IrStmt::Let { name, init })
+    }
+
+    /// `<T, N>` after `array` in a `let`: a zeroed private array of f32, u32 or i32.
+    fn parse_private_array_type(&mut self) -> Result<TypeId, ParseError> {
+        self.expect(&Tok::Lt, "`<` in array<T, N>")?;
+        let element = self.parse_scalar_type()?;
+        let (f32_id, u32_id, i32_id) = (
+            self.types.f32_id(),
+            self.types.u32_id(),
+            self.types.i32_id(),
+        );
+        if ![f32_id, u32_id, i32_id].contains(&element) {
+            return self.err("private arrays hold f32, u32 or i32");
+        }
+        self.expect(&Tok::Comma, "`,` in array<T, N>")?;
+        let len = match self.peek() {
+            Some(Tok::Int(v)) if (1..=MAX_PRIVATE_ARRAY).contains(v) => *v as u32,
+            _ => {
+                return self.err(format!(
+                    "private array length must be a literal from 1 to {MAX_PRIVATE_ARRAY}"
+                ));
+            }
+        };
+        self.pos += 1;
+        self.expect(&Tok::Gt, "`>` in array<T, N>")?;
+        Ok(self.types.intern(Type::Array {
+            element,
+            length: ArrayLen::Const(len),
+        }))
     }
 
     pub(super) fn parse_if(&mut self, ctx: &mut Ctx) -> Result<IrStmt, ParseError> {

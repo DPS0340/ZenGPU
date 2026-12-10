@@ -9,7 +9,9 @@ use crate::ir::node::{
     AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_load_image,
     stmts_store_image, stmts_use_subgroup_query, stmts_use_workgroup_reduce,
 };
-use crate::ir::typeck::{ComputeTypeCtx, frag_parts, type_of_compute_expr, u32_vec_lanes};
+use crate::ir::typeck::{
+    ComputeTypeCtx, frag_parts, private_array, type_of_compute_expr, u32_vec_lanes,
+};
 use crate::ir::types::{FloatFormat, FragUse, IntWidth, Signedness, Type, TypeId};
 use crate::ir::validate::check_uniformity;
 use crate::ir::{EntryKind, Module, ParamKind};
@@ -26,8 +28,12 @@ pub fn lower_compute(module: &Module) -> Result<MslShader, Diagnostic> {
 
     let mut locals: HashMap<&str, &'static str> = HashMap::new();
     let mut frags: HashMap<&str, FragTiles> = HashMap::new();
+    let mut arrays: HashMap<&str, u32> = HashMap::new();
     for (n, t) in &e.locals {
-        if frag_parts(&module.types, *t).is_some() {
+        if let Some((elem, len)) = private_array(&module.types, *t) {
+            arrays.insert(n.as_str(), len);
+            locals.insert(n.as_str(), msl_scalar(module.types.get(elem))?);
+        } else if frag_parts(&module.types, *t).is_some() {
             frags.insert(n.as_str(), frag_tiles(&module.types, *t)?);
         } else {
             locals.insert(n.as_str(), msl_scalar(module.types.get(*t))?);
@@ -342,6 +348,7 @@ inline uint zsl_byte_perm(uint a, uint b, uint sel) {
         types: RefCell::new(module.types.clone()),
         type_ctx,
         locals,
+        arrays,
         frags,
         buffer_elems,
         shared_elems,
@@ -407,6 +414,8 @@ struct Ctx<'a> {
     type_ctx: ComputeTypeCtx,
     types: RefCell<TypeArena>,
     locals: HashMap<&'a str, &'static str>,
+    /// Private `array<T, N>` locals and their lengths; `locals` holds the element type.
+    arrays: HashMap<&'a str, u32>,
     frags: HashMap<&'a str, FragTiles>,
     buffer_elems: HashMap<&'a str, &'static str>,
     shared_elems: HashMap<&'a str, &'static str>,
@@ -558,7 +567,14 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             } else {
                 let ty = ctx.locals.get(name.as_str()).copied().unwrap_or("uint");
                 indent(s, depth);
-                let _ = writeln!(s, "{} {} = {};", ty, name, emit_expr(ctx, init)?);
+                match ctx.arrays.get(name.as_str()) {
+                    Some(len) => {
+                        let _ = writeln!(s, "{ty} {name}[{len}] = {{}};");
+                    }
+                    None => {
+                        let _ = writeln!(s, "{} {} = {};", ty, name, emit_expr(ctx, init)?);
+                    }
+                }
             }
         }
         IrStmt::AssignLocal { name, value } => {
@@ -617,6 +633,15 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             )?;
         }
 
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => {
+            indent(s, depth);
+            let idx = emit_expr(ctx, index)?;
+            let _ = writeln!(s, "{array}[{idx}] = {};", emit_expr(ctx, value)?);
+        }
         IrStmt::AssignShared { name, index, value } => {
             indent(s, depth);
             let val = emit_expr(ctx, value)?;
@@ -1004,12 +1029,12 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
             }
             format!("uint{}({})", dim, args_s.join(", "))
         }
+        IrExpr::Index { array, index } => format!("{array}[{}]", emit_expr(ctx, index)?),
         IrExpr::Input(_)
         | IrExpr::Swizzle { .. }
         | IrExpr::Sample { .. }
         | IrExpr::SampleCompare { .. }
-        | IrExpr::ArrayLit(_)
-        | IrExpr::Index { .. } => {
+        | IrExpr::ArrayLit(_) => {
             return Err(Diagnostic::new(
                 DiagnosticCode::Internal,
                 "MSL compute backend: graphics-only IR node in a compute module",

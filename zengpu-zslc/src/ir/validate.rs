@@ -143,7 +143,9 @@ fn check_stmt(
         IrStmt::Let { init, .. } | IrStmt::AssignLocal { value: init, .. } | IrStmt::Eval(init) => {
             check_expr(init, ctx, types, bool_id)
         }
-        IrStmt::AssignBuffer { index, value, .. } | IrStmt::AssignShared { index, value, .. } => {
+        IrStmt::AssignBuffer { index, value, .. }
+        | IrStmt::AssignShared { index, value, .. }
+        | IrStmt::AssignIndex { index, value, .. } => {
             check_expr(index, ctx, types, bool_id)?;
             check_expr(value, ctx, types, bool_id)
         }

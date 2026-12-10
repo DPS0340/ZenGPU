@@ -153,6 +153,15 @@ pub(super) fn rename_stmt(stmt: &IrStmt, map: &HashMap<String, String>) -> IrStm
             index: rename_expr(index, map),
             value: rename_expr(value, map),
         },
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => IrStmt::AssignIndex {
+            array: renamed(array),
+            index: rename_expr(index, map),
+            value: rename_expr(value, map),
+        },
         IrStmt::FragStore {
             src,
             offset,
@@ -330,6 +339,15 @@ pub(super) fn resolve_construct_types_stmt(stmt: &IrStmt, types: &mut TypeArena)
 
         IrStmt::AssignShared { name, index, value } => IrStmt::AssignShared {
             name: name.clone(),
+            index: resolve_construct_types_expr(index, types),
+            value: resolve_construct_types_expr(value, types),
+        },
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => IrStmt::AssignIndex {
+            array: array.clone(),
             index: resolve_construct_types_expr(index, types),
             value: resolve_construct_types_expr(value, types),
         },

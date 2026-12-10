@@ -13,6 +13,7 @@
 //! param     := Ident ":" ("device" "mut"? "buffer" "<" scalar ">" | "global_id" | Ident)
 //! block     := "{" stmt* "}"
 //! stmt      := "let" Ident (":" scalar)? "=" expr
+//!            | "let" Ident ":" "array" "<" scalar "," Int ">"
 //!            | "if" expr block ("else" block)?
 //!            | "for" Ident "in" expr ".." expr block
 //!            | "barrier" "(" ")"
@@ -65,10 +66,10 @@ use crate::ir::arena::TypeArena;
 use crate::ir::node::{AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp};
 
 use crate::ir::typeck::{
-    StorageElem, frag_parts, i8_type, storage_byte_size, storage_elem, storage_value_type,
-    type_of_compute_expr, type_of_graphics_expr, u8_type, u32_vec_lanes,
+    StorageElem, frag_parts, i8_type, private_array, storage_byte_size, storage_elem,
+    storage_value_type, type_of_compute_expr, type_of_graphics_expr, u8_type, u32_vec_lanes,
 };
-use crate::ir::types::TypeId;
+use crate::ir::types::{ArrayLen, Type, TypeId};
 use crate::ir::{
     Backend, Entry, EntryKind, GfxBuiltin, GfxInput, GfxOutput, GfxScalar, GfxSlot, GraphicsEntry,
     GraphicsModule, Module, Mutability, Param, ParamKind, SharedDecl,

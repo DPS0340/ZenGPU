@@ -9,7 +9,7 @@ use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_workgroup_reduce};
 use crate::ir::typeck::{
-    ComputeTypeCtx, StorageElem, storage_elem, type_of_compute_expr, u32_vec_lanes,
+    ComputeTypeCtx, StorageElem, private_array, storage_elem, type_of_compute_expr, u32_vec_lanes,
 };
 use crate::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
 use crate::ir::validate::check_uniformity;
@@ -36,10 +36,16 @@ pub fn lower_compute(module: &Module) -> Result<HipShader, Diagnostic> {
     }
 
     let mut locals: HashMap<&str, &'static str> = HashMap::new();
+    let mut arrays: HashMap<&str, u32> = HashMap::new();
     for (n, t) in &e.locals {
-        let cty = match frag::hip_frag_type(&module.types, *t) {
-            Some(cty) => cty,
-            None => hip_scalar(module.types.get(*t))?,
+        let cty = if let Some((elem, len)) = private_array(&module.types, *t) {
+            arrays.insert(n.as_str(), len);
+            hip_scalar(module.types.get(elem))?
+        } else {
+            match frag::hip_frag_type(&module.types, *t) {
+                Some(cty) => cty,
+                None => hip_scalar(module.types.get(*t))?,
+            }
         };
         locals.insert(n.as_str(), cty);
     }
@@ -320,6 +326,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
 
     let ctx = Ctx {
         locals,
+        arrays,
         bf16_buffers,
         f16_buffers,
         type_ctx: ComputeTypeCtx {
@@ -364,6 +371,8 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
 
 struct Ctx<'a> {
     locals: HashMap<&'a str, &'static str>,
+    /// Private `array<T, N>` locals and their lengths; `locals` holds the element type.
+    arrays: HashMap<&'a str, u32>,
     bf16_buffers: HashSet<&'a str>,
     f16_buffers: HashSet<&'a str>,
     type_ctx: ComputeTypeCtx,
@@ -585,6 +594,10 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
                 .copied()
                 .unwrap_or("unsigned int");
             indent(s, depth);
+            if let Some(len) = ctx.arrays.get(name.as_str()) {
+                let _ = writeln!(s, "{ty} {name}[{len}] = {{}};");
+                return Ok(());
+            }
             if is_frag_zero_acc(init) {
                 let _ = writeln!(s, "{ty} {name} = {{}};");
             } else {
@@ -670,6 +683,15 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
                 format!("{name}(&{buf}[(unsigned int)({idx})], ({cty})({val}))")
             };
             let _ = writeln!(s, "{call};");
+        }
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => {
+            indent(s, depth);
+            let idx = emit_expr(ctx, index)?;
+            let _ = writeln!(s, "{array}[{idx}] = {};", emit_expr(ctx, value)?);
         }
         IrStmt::AssignShared { name, index, value } => {
             indent(s, depth);
@@ -790,11 +812,11 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 .unwrap_or("x");
             format!("{}.{}", emit_expr(ctx, base)?, field)
         }
+        IrExpr::Index { array, index } => format!("{array}[{}]", emit_expr(ctx, index)?),
         IrExpr::Swizzle { .. }
         | IrExpr::Sample { .. }
         | IrExpr::SampleCompare { .. }
-        | IrExpr::ArrayLit(_)
-        | IrExpr::Index { .. } => {
+        | IrExpr::ArrayLit(_) => {
             return Err(Diagnostic::new(
                 DiagnosticCode::Internal,
                 "swizzles, arrays and texture samples are graphics-only and never reach a compute backend",

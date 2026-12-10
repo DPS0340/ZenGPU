@@ -333,11 +333,28 @@ impl<'a> Parser<'a> {
                             index: Box::new(index),
                         });
                     }
+                    if ctx
+                        .locals
+                        .get(&name)
+                        .is_some_and(|&t| private_array(&self.types, t).is_some())
+                    {
+                        let idx_ty = type_of_compute_expr(&index, &ctx.type_ctx(), &mut self.types);
+                        if idx_ty != self.types.u32_id() {
+                            return self.err("private array index must be u32");
+                        }
+                        return Ok(IrExpr::Index {
+                            array: name,
+                            index: Box::new(index),
+                        });
+                    }
                     return self.err(format!(
-                        "`{name}` is not a buffer or shared array; cannot index"
+                        "`{name}` is not a buffer, shared or private array; cannot index"
                     ));
                 }
-                if ctx.locals.contains_key(&name) {
+                if let Some(&ty) = ctx.locals.get(&name) {
+                    if private_array(&self.types, ty).is_some() {
+                        return self.err(format!("`{name}` is an array; index it as `{name}[i]`"));
+                    }
                     Ok(IrExpr::Local(name))
                 } else {
                     self.err(format!("unknown identifier `{name}`"))

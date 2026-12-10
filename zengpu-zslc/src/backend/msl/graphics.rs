@@ -406,6 +406,12 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
                 "MSL graphics backend: workgroup operations are unavailable in graphics shaders",
             ));
         }
+        IrStmt::AssignIndex { .. } => {
+            return Err(Diagnostic::new(
+                DiagnosticCode::Internal,
+                "MSL graphics backend: array element stores are compute-only",
+            ));
+        }
         IrStmt::Atomic {
             op,
             buf,

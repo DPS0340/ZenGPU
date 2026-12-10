@@ -785,6 +785,7 @@ fn lower_stmt(ctx: &mut Ctx<'_>, stmt: &IrStmt) -> R<()> {
         IrStmt::AssignShared { .. } | IrStmt::Barrier | IrStmt::SharedBarrier => {
             Err("workgroup operations are only available in compute shaders".into())
         }
+        IrStmt::AssignIndex { .. } => Err("array element stores are compute-only".into()),
         IrStmt::Atomic {
             op: aop,
             buf,
