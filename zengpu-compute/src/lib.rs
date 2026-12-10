@@ -4,6 +4,7 @@
 mod pool;
 
 pub mod elementwise;
+pub mod kernels;
 pub mod ops;
 
 pub use elementwise::ElementwiseKernels;

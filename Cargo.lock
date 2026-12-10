@@ -1766,6 +1766,7 @@ name = "zengpu-compute"
 version = "0.2.0"
 dependencies = [
  "zengpu-hal",
+ "zengpu-hip",
  "zengpu-shader",
 ]
 
