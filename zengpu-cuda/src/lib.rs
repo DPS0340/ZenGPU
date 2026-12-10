@@ -56,6 +56,14 @@ unsafe extern "C" {
 }
 
 const NVRTC_SUCCESS: i32 = 0;
+/// `CU_MEM_ATTACH_GLOBAL`: unified memory any stream of the process may use.
+const MEM_ATTACH_GLOBAL: u32 = 1;
+/// `CU_MEM_ADVISE_SET_PREFERRED_LOCATION`: where the driver keeps a unified memory range.
+const MEM_ADVISE_SET_PREFERRED_LOCATION: u32 = 3;
+/// `CU_MEM_ADVISE_SET_ACCESSED_BY`: keep the range mapped for a device that does not hold it.
+const MEM_ADVISE_SET_ACCESSED_BY: u32 = 5;
+/// `CU_DEVICE_CPU`: host memory as a unified memory location.
+const DEVICE_CPU: sys::CUdevice = -1;
 
 /// Device code ready for `cuModuleLoadData`.
 enum ModuleImage {
@@ -1366,6 +1374,28 @@ impl CudaShared {
         f()
     }
 
+    /// Keeps the unified memory at `ptr` in host memory, mapped for the device to read in
+    /// place. The context must be current.
+    fn keep_on_host(&self, ptr: u64, len: usize) -> Result<()> {
+        let mut device: sys::CUdevice = 0;
+        // SAFETY: context is current; the calls set the range's policy only.
+        unsafe {
+            cu(sys::cuCtxGetDevice(&mut device))?;
+            cu(sys::cuMemAdvise(
+                ptr,
+                len,
+                MEM_ADVISE_SET_PREFERRED_LOCATION,
+                DEVICE_CPU,
+            ))?;
+            cu(sys::cuMemAdvise(
+                ptr,
+                len,
+                MEM_ADVISE_SET_ACCESSED_BY,
+                device,
+            ))
+        }
+    }
+
     /// Takes a pooled event, or creates one. The context must be current.
     fn take_event(&self) -> Result<sys::CUevent> {
         if let Some(ev) = self
@@ -2043,6 +2073,42 @@ impl Drop for CudaDevice {
 }
 
 impl CudaDevice {
+    /// A buffer of unified memory that stays in host memory, which the device reads in place,
+    /// only slower. Such buffers may add up to more than the device holds. `desc.memory` is
+    /// not read.
+    pub fn create_host_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
+        self.alloc_buffer(desc, true)
+    }
+
+    fn alloc_buffer(&self, desc: BufferDesc, host: bool) -> Result<BufferHandle> {
+        self.shared.with_current(|| {
+            let mut ptr: u64 = 0;
+            let len = driver_len(desc.size)?;
+            if host {
+                // SAFETY: context is current; writes one device pointer.
+                cu(unsafe { sys::cuMemAllocManaged(&mut ptr, len, MEM_ATTACH_GLOBAL) })?;
+                if let Err(error) = self.shared.keep_on_host(ptr, len) {
+                    // SAFETY: ptr came from cuMemAllocManaged above and is not shared yet.
+                    unsafe { sys::cuMemFree_v2(ptr) };
+                    return Err(error);
+                }
+            } else {
+                // SAFETY: context is current; writes one device pointer.
+                cu(unsafe { sys::cuMemAlloc_v2(&mut ptr, len) })?;
+            }
+            self.buffers
+                .lock()
+                .map_err(|_| GpuError::DeviceLost)
+                .map(|mut buffers| {
+                    buffers.insert(CudaBuffer {
+                        ptr,
+                        len: desc.size,
+                        usage: desc.usage,
+                    })
+                })
+        })
+    }
+
     /// Resolves a dispatch into launch values. No driver call is made, so the context need
     /// not be current.
     fn resolve_dispatch(&self, op: &zengpu_hal::DispatchOp<'_>) -> Result<Launch> {
@@ -2455,20 +2521,7 @@ impl GpuDevice for CudaDevice {
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
-        self.shared.with_current(|| {
-            let mut ptr: u64 = 0;
-            cu(unsafe { sys::cuMemAlloc_v2(&mut ptr, driver_len(desc.size)?) })?;
-            self.buffers
-                .lock()
-                .map_err(|_| GpuError::DeviceLost)
-                .map(|mut buffers| {
-                    buffers.insert(CudaBuffer {
-                        ptr,
-                        len: desc.size,
-                        usage: desc.usage,
-                    })
-                })
-        })
+        self.alloc_buffer(desc, false)
     }
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
@@ -3137,6 +3190,37 @@ mod tests {
             .expect("read into caller-owned storage failed");
         assert_eq!(caller_owned.as_slice(), &data[17..49]);
         device.destroy_buffer(buf);
+    }
+
+    #[test]
+    fn host_buffer_round_trips_and_copies_to_device_memory() {
+        let Some(device) = cuda_device() else { return };
+        let cuda = device
+            .as_any()
+            .downcast_ref::<CudaDevice>()
+            .expect("cuda device");
+        let desc = BufferDesc {
+            size: 1 << 20,
+            usage: BufferUsage::STORAGE
+                | BufferUsage::TRANSFER_SRC
+                | BufferUsage::TRANSFER_DST
+                | BufferUsage::READBACK,
+            memory: zengpu_hal::MemoryUsage::GpuOnly,
+        };
+        let host = cuda.create_host_buffer(desc).expect("create_host_buffer");
+        let local = device.create_buffer(desc).expect("create_buffer");
+        let data: Vec<u8> = (0..desc.size).map(|i| (i * 7 + i / 251) as u8).collect();
+        device.write_buffer(host, 0, &data).expect("write");
+        assert_eq!(device.read_buffer(host, 0, desc.size).expect("read"), data);
+        device
+            .copy_buffer(host, 4096, local, 0, desc.size - 4096)
+            .expect("copy");
+        let copied = device
+            .read_buffer(local, 0, desc.size - 4096)
+            .expect("read");
+        assert_eq!(copied, data[4096..]);
+        device.destroy_buffer(host);
+        device.destroy_buffer(local);
     }
 
     #[test]

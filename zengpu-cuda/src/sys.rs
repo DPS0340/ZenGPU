@@ -120,6 +120,17 @@ unsafe extern "C" {
     pub(crate) fn cuEventRecord(event: CUevent, stream: CUstream) -> CUresult;
 
     pub(crate) fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult;
+    pub(crate) fn cuMemAllocManaged(
+        dptr: *mut CUdeviceptr,
+        bytesize: usize,
+        flags: u32,
+    ) -> CUresult;
+    pub(crate) fn cuMemAdvise(
+        dptr: CUdeviceptr,
+        count: usize,
+        advice: u32,
+        device: CUdevice,
+    ) -> CUresult;
     pub(crate) fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult;
     pub(crate) fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
     pub(crate) fn cuMemHostAlloc(pp: *mut *mut c_void, bytesize: usize, flags: u32) -> CUresult;
