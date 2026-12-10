@@ -37,7 +37,7 @@ use zengpu_hal::{
     HalCapabilities, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle, PipelineStats,
     PowerPreference, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
     ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
-    UsageError, marker,
+    UsageError, WaitPolicy, marker,
 };
 
 mod hip_layout {
@@ -113,45 +113,34 @@ const POLL_SLEEP: Duration = Duration::from_micros(100);
 /// An infinite wait polls this long before sleeping in `hipEventSynchronize`.
 const WAIT_SPIN: Duration = Duration::from_micros(200);
 
-/// `spin`, `yield` or `block` (default): how HIP waits for the device.
+/// `spin`, `yield` or `block`: how HIP waits for the device. Overrides the [`WaitPolicy`] the
+/// instance was made with.
 pub const SYNC_ENV: &str = "ZENGPU_HIP_SYNC";
 /// Same as `ZENGPU_HIP_SYNC=spin`.
 pub const SPIN_WAIT_ENV: &str = "ZENGPU_HIP_SPIN_WAIT";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WaitMode {
-    Spin,
-    Yield,
-    Block,
-}
-
-impl WaitMode {
-    fn from_env() -> Self {
-        let Some(value) = env::var_os(SYNC_ENV) else {
-            return if env::var_os(SPIN_WAIT_ENV).is_some() {
-                WaitMode::Spin
-            } else {
-                WaitMode::Block
-            };
-        };
-        match value.to_str().map(str::trim) {
-            Some("spin") => WaitMode::Spin,
-            Some("yield") => WaitMode::Yield,
-            Some("block") => WaitMode::Block,
-            _ => {
-                log::warn!("hip: {SYNC_ENV}={value:?} is not spin, yield or block; using block");
-                WaitMode::Block
-            }
+/// The wait policy [`SYNC_ENV`] or [`SPIN_WAIT_ENV`] asks for, if any.
+fn env_wait() -> Option<WaitPolicy> {
+    let Some(value) = env::var_os(SYNC_ENV) else {
+        return env::var_os(SPIN_WAIT_ENV).map(|_| WaitPolicy::Spin);
+    };
+    match value.to_str().map(str::trim) {
+        Some("spin") => Some(WaitPolicy::Spin),
+        Some("yield") => Some(WaitPolicy::Yield),
+        Some("block") => Some(WaitPolicy::Block),
+        _ => {
+            log::warn!("hip: {SYNC_ENV}={value:?} is not spin, yield or block; ignored");
+            None
         }
     }
+}
 
-    /// `hipDeviceScheduleSpin`, `hipDeviceScheduleYield`, `hipDeviceScheduleBlockingSync`.
-    fn device_flags(self) -> u32 {
-        match self {
-            WaitMode::Spin => 1,
-            WaitMode::Yield => 2,
-            WaitMode::Block => 4,
-        }
+/// `hipDeviceScheduleSpin`, `hipDeviceScheduleYield`, `hipDeviceScheduleBlockingSync`.
+fn schedule_flags(wait: WaitPolicy) -> u32 {
+    match wait {
+        WaitPolicy::Spin => 1,
+        WaitPolicy::Yield => 2,
+        _ => 4,
     }
 }
 
@@ -1406,6 +1395,13 @@ pub struct HipInstance {
 
 impl HipInstance {
     pub fn new() -> Result<Self> {
+        Self::with_wait(WaitPolicy::default())
+    }
+
+    /// [`HipInstance::new`] whose devices wait the way `wait` says, unless [`SYNC_ENV`] is set.
+    /// HIP keeps the first schedule a device gets in a process, so a later instance cannot change
+    /// it.
+    pub fn with_wait(wait: WaitPolicy) -> Result<Self> {
         workarounds::apply_process_env();
         if !ffi::runtime_loaded() {
             return Err(GpuError::Unsupported(
@@ -1426,12 +1422,12 @@ impl HipInstance {
         )
         .map_err(with_hint)?;
 
-        let mode = WaitMode::from_env();
-        log::debug!("hip: wait mode {mode:?}");
+        let wait = env_wait().unwrap_or(wait);
+        log::debug!("hip: wait policy {wait:?}");
         for ordinal in 0..count {
             unsafe {
                 if hipSetDevice(ordinal) == HIP_SUCCESS {
-                    let _ = hipSetDeviceFlags(mode.device_flags());
+                    let _ = hipSetDeviceFlags(schedule_flags(wait));
                 }
             }
         }
