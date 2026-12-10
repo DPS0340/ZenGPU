@@ -2247,7 +2247,7 @@ impl GpuDevice for HipDevice {
         let touched = [(buf.ptr as usize, false)];
         let sub = self.core.record(
             cycle_id,
-            Lane::Download,
+            Lane::Compute,
             Some(lease),
             &touched,
             |core| unsafe {
@@ -2257,7 +2257,7 @@ impl GpuDevice for HipDevice {
                         (buf.ptr as *const u8).add(offset) as *const c_void,
                         len,
                         buf.copy_kind(HIP_MEMCPY_D2H),
-                        core.download,
+                        core.stream,
                     ),
                     "hipMemcpyAsync D→H",
                 )
