@@ -438,6 +438,26 @@ fn buffer_is_u8(ctx: &Ctx<'_>, buf: &str) -> bool {
     })
 }
 
+/// A device-buffer index with its `+` and `*` chains in 64 bits, so constant terms fold into
+/// address offsets instead of each needing its own wrapped 32-bit address.
+fn emit_buffer_index(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
+    let u32_id = ctx.types.borrow_mut().u32_id();
+    Ok(match e {
+        IrExpr::LitU32(v) => format!("{v}ull"),
+        IrExpr::Binary {
+            op: op @ (IrBinOp::Add | IrBinOp::Mul),
+            lhs,
+            rhs,
+        } if expr_type_id(ctx, e) == u32_id => format!(
+            "({} {} {})",
+            emit_buffer_index(ctx, lhs)?,
+            if *op == IrBinOp::Add { "+" } else { "*" },
+            emit_buffer_index(ctx, rhs)?
+        ),
+        _ => format!("(unsigned long long)({})", emit_expr(ctx, e)?),
+    })
+}
+
 fn expr_is_f32(ctx: &Ctx<'_>, expr: &IrExpr) -> bool {
     let ty = expr_type_id(ctx, expr);
     ty == ctx.types.borrow_mut().f32_id()
@@ -633,7 +653,7 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
         }
         IrStmt::AssignBuffer { buf, index, value } => {
             indent(s, depth);
-            let idx = emit_expr(ctx, index)?;
+            let idx = emit_buffer_index(ctx, index)?;
             let val = emit_expr(ctx, value)?;
             let val = if ctx.bf16_buffers.contains(buf.as_str()) {
                 format!("f32_to_bf16({val})")
@@ -816,6 +836,9 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 .copied()
                 .unwrap_or("x");
             format!("{}.{}", emit_expr(ctx, base)?, field)
+        }
+        IrExpr::Index { array, index } if ctx.type_ctx.buffers.contains_key(array) => {
+            format!("{array}[{}]", emit_buffer_index(ctx, index)?)
         }
         IrExpr::Index { array, index } => format!("{array}[{}]", emit_expr(ctx, index)?),
         IrExpr::Swizzle { .. }
