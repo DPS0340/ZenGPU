@@ -202,9 +202,9 @@ type Outcome<T> = Result<T, String>;
 
 struct Lowered {
     spv: Outcome<Vec<u32>>,
-    hip: Outcome<String>,
+    hip: Outcome<(String, String)>,
     msl: Outcome<String>,
-    cuda: Outcome<String>,
+    cuda: Outcome<(String, String)>,
 }
 
 impl Lowered {
@@ -279,7 +279,7 @@ fn lower_all(shader: &Shader) -> Lowered {
     let hip = if cfg!(feature = "hip") {
         match shader {
             Shader::Compute(m) => backend::hip::lower_compute(m)
-                .map(|s| s.source)
+                .map(|s| (s.source, s.entry))
                 .map_err(|d| d.message),
             Shader::Graphics(_) => Err("the hip backend has no graphics lowering".into()),
         }
@@ -303,7 +303,7 @@ fn lower_all(shader: &Shader) -> Lowered {
     let cuda = if cfg!(feature = "cuda") {
         match shader {
             Shader::Compute(m) => backend::cuda::lower_compute(m)
-                .map(|s| s.source)
+                .map(|s| (s.source, s.entry))
                 .map_err(|d| d.message),
             Shader::Graphics(_) => Err("the cuda backend has no graphics lowering".into()),
         }
@@ -349,10 +349,13 @@ fn compile_zsl_all(src: &str) -> Result<TokenStream, String> {
         }
         Err(msg) => push_err(&mut s, msg),
     }
+    let source = |o: &Outcome<(String, String)>| {
+        o.as_ref().map(|(src, _)| src.clone()).map_err(Clone::clone)
+    };
     for (field, text) in [
-        ("hip", &lowered.hip),
+        ("hip", &source(&lowered.hip)),
         ("msl", &lowered.msl),
-        ("cuda", &lowered.cuda),
+        ("cuda", &source(&lowered.cuda)),
     ] {
         s.push_str(", ");
         s.push_str(field);
@@ -365,6 +368,12 @@ fn compile_zsl_all(src: &str) -> Result<TokenStream, String> {
             }
             Err(msg) => push_err(&mut s, msg),
         }
+    }
+    for (field, outcome) in [("hip_entry", &lowered.hip), ("cuda_entry", &lowered.cuda)] {
+        s.push_str(", ");
+        s.push_str(field);
+        s.push_str(": ");
+        push_str_lit(&mut s, outcome.as_ref().map_or("", |(_, entry)| entry));
     }
     s.push_str(", reflection: ");
     s.push_str(&reflection_to_slice_str(&reflection, types));

@@ -3,7 +3,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::backend::hip::{ENTRY, HipShader};
+use crate::backend::hip::HipShader;
+use crate::backend::{ENTRY_SLOT, name_kernel};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_workgroup_reduce};
@@ -245,7 +246,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         s,
         "extern \"C\" __global__ __launch_bounds__({bounds}){waves}"
     );
-    let _ = writeln!(s, "void {ENTRY}(");
+    let _ = writeln!(s, "{ENTRY_SLOT}");
 
     for (i, (name, mutability, elem)) in buffers.iter().enumerate() {
         let comma = if i + 1 < buffers.len() + scalars.len() {
@@ -346,9 +347,10 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
     }
 
+    let (source, entry) = name_kernel(s, &e.name);
     Ok(HipShader {
-        source: s,
-        entry: ENTRY,
+        source,
+        entry,
         buffer_count: buffers.len() as u32,
         has_scalars: !scalars.is_empty(),
         local_size,

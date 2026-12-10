@@ -3,7 +3,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::backend::cuda::{CudaShader, ENTRY};
+use crate::backend::cuda::CudaShader;
+use crate::backend::{ENTRY_SLOT, name_kernel};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_workgroup_reduce};
@@ -269,7 +270,7 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         ),
         None => writeln!(s, "extern \"C\" __global__ __launch_bounds__({bounds})"),
     };
-    let _ = writeln!(s, "void {ENTRY}(");
+    let _ = writeln!(s, "{ENTRY_SLOT}");
 
     for (i, (name, mutability, elem)) in buffers.iter().enumerate() {
         let comma = if i + 1 < buffers.len() + scalars.len() {
@@ -369,9 +370,10 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
     }
 
+    let (source, entry) = name_kernel(s, &e.name);
     Ok(CudaShader {
-        source: s,
-        entry: ENTRY,
+        source,
+        entry,
         buffer_count: buffers.len() as u32,
         has_scalars: !scalars.is_empty(),
         local_size,

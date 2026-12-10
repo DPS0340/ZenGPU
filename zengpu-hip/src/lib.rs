@@ -5514,7 +5514,7 @@ extern "C" __global__ void inc(unsigned int* data, unsigned int n) {
             let pipeline = device
                 .create_compute_pipeline(zengpu_hal::ComputePipelineDesc {
                     shader,
-                    entry: hip.entry,
+                    entry: &hip.entry,
                     block: [32, 1, 1],
                 })
                 .unwrap();

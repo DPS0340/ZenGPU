@@ -186,7 +186,7 @@ fn lower_backends(zsl: &str) -> Result<Lowered, TileError> {
             "msl",
             msl::lower_compute(&module).map(|s| BackendSource {
                 text: s.source,
-                entry: s.entry,
+                entry: s.entry.to_string(),
             }),
         ),
     })
@@ -330,7 +330,9 @@ mod tests {
         assert!(compiled.notes().is_empty());
         assert!(compiled.zsl().contains("kernel gemm("));
         assert!(compiled.spirv().unwrap().len() > 5);
-        assert!(compiled.hip().unwrap().text.contains("zsl_kernel"));
+        let hip = compiled.hip().unwrap();
+        assert_eq!(hip.entry, "zsl_gemm");
+        assert!(hip.text.contains("void zsl_gemm("));
         assert!(compiled.cuda().is_ok());
         assert!(compiled.msl().is_ok());
     }

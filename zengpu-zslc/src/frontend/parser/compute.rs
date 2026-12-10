@@ -89,8 +89,8 @@ impl<'a> Parser<'a> {
         }
 
         let shader = if self.eat_kw("kernel") {
-            let _name = self.ident()?;
-            Shader::Compute(self.parse_kernel_rest(local_size, occupancy)?)
+            let name = self.ident()?;
+            Shader::Compute(self.parse_kernel_rest(name, local_size, occupancy)?)
         } else if self.eat_kw("vertex") {
             let _name = self.ident()?;
             Shader::Graphics(self.parse_graphics_rest(false)?)
@@ -114,6 +114,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_kernel_rest(
         &mut self,
+        name: String,
         local_size: [u32; 3],
         occupancy: Occupancy,
     ) -> Result<Module, ParseError> {
@@ -172,6 +173,7 @@ impl<'a> Parser<'a> {
 
         Ok(Module {
             entry: Entry {
+                name,
                 kind: EntryKind::Compute {
                     local_size,
                     occupancy,

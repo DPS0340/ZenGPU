@@ -98,6 +98,10 @@ pub struct ZslShader {
     pub msl: Result<&'static str, &'static str>,
     /// CUDA C++ source for NVIDIA CUDA (compiled at runtime via NVRTC).
     pub cuda: Result<&'static str, &'static str>,
+    /// HIP kernel symbol, `zsl_<name>` for `kernel <name>`.
+    pub hip_entry: &'static str,
+    /// CUDA kernel symbol, `zsl_<name>` for `kernel <name>`.
+    pub cuda_entry: &'static str,
     /// Push-constant layout and binding metadata. Compute: buffer params, then scalars. Graphics:
     /// scalars, then buffer params.
     pub reflection: &'static [ParamLayout],
@@ -113,9 +117,11 @@ impl ZslShader {
             BackendPreference::OpenGl => Err(GpuError::Unsupported(
                 "OpenGL shader lowering is not implemented".into(),
             )),
-            BackendPreference::Hip => Ok((ShaderDesc::hip(self.hip_src()?), "zsl_kernel")),
+            BackendPreference::Hip => Ok((ShaderDesc::hip(self.hip_src()?), self.hip_entry)),
             BackendPreference::Metal => Ok((ShaderDesc::msl(self.msl_src()?), "zsl_main")),
-            BackendPreference::Cuda => Ok((ShaderDesc::cuda_src(self.cuda_src()?), "zsl_kernel")),
+            BackendPreference::Cuda => {
+                Ok((ShaderDesc::cuda_src(self.cuda_src()?), self.cuda_entry))
+            }
             _ => Ok((self.spirv_desc()?, "main")),
         }
     }
@@ -363,7 +369,12 @@ mod zsl_native_tests {
             "the OpenGL placeholder must not silently receive Vulkan SPIR-V"
         );
         #[cfg(feature = "hip")]
-        assert!(SHADER.hip.unwrap().contains("zsl_kernel"));
+        {
+            assert_eq!(SHADER.hip_entry, "zsl_saxpy");
+            assert!(SHADER.hip.unwrap().contains("void zsl_saxpy("));
+            let (_, entry) = SHADER.for_backend(BackendPreference::Hip).unwrap();
+            assert_eq!(entry, "zsl_saxpy");
+        }
     }
 
     #[test]

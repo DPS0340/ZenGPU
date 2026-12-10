@@ -74,6 +74,8 @@ pub struct Occupancy {
 
 #[derive(Debug, Clone)]
 pub struct Entry {
+    /// Kernel name as written after `kernel`.
+    pub name: String,
     pub kind: EntryKind,
     pub params: Vec<Param>,
     pub shared: Vec<SharedDecl>,

@@ -335,7 +335,7 @@ int main() {{
     if (hipMalloc(&dsrc, src.size()*sizeof(unsigned short)) != hipSuccess ||
         hipMalloc(&dout, out.size()*sizeof(unsigned short)) != hipSuccess) return 2;
     hipMemcpy(dsrc, src.data(), src.size()*sizeof(unsigned short), hipMemcpyHostToDevice);
-    zsl_kernel<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
+    zsl_copy_bf16<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(unsigned short), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -437,7 +437,7 @@ int main() {{
     if (hipMalloc(&dsrc, src.size()*sizeof(unsigned short)) != hipSuccess ||
         hipMalloc(&dout, out.size()*sizeof(unsigned short)) != hipSuccess) return 2;
     hipMemcpy(dsrc, src.data(), src.size()*sizeof(unsigned short), hipMemcpyHostToDevice);
-    zsl_kernel<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
+    zsl_copy_f16<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(unsigned short), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -1825,7 +1825,7 @@ int main() {{
     if (hipMalloc(&dsize, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&did, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&dlane, N*sizeof(unsigned)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(N/WG), dim3(WG)>>>(dsize, did, dlane);
+    zsl_query<<<dim3(N/WG), dim3(WG)>>>(dsize, did, dlane);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(size.data(), dsize, N*sizeof(unsigned), hipMemcpyDeviceToHost);
     hipMemcpy(id.data(), did, N*sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -1903,7 +1903,7 @@ int main() {{
     unsigned *dany = nullptr, *dall = nullptr;
     if (hipMalloc(&dany, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&dall, N*sizeof(unsigned)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(GROUPS), dim3(WG)>>>(dany, dall, GROUPS);
+    zsl_vote<<<dim3(GROUPS), dim3(WG)>>>(dany, dall, GROUPS);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(any.data(), dany, N*sizeof(unsigned), hipMemcpyDeviceToHost);
     hipMemcpy(all.data(), dall, N*sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -1988,7 +1988,7 @@ int main() {{
         hipMalloc(&d_scan_exclusive, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&d_reduce_min, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&d_reduce_max, N*sizeof(unsigned)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(GROUPS), dim3(WG)>>>(
+    zsl_subgroup_arithmetic_proof<<<dim3(GROUPS), dim3(WG)>>>(
         d_reduce_add, d_scan_inclusive, d_scan_exclusive, d_reduce_min, d_reduce_max);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(reduce_add.data(), d_reduce_add, N*sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -2091,7 +2091,7 @@ int main() {{
     if (hipMalloc(&d_add, N*sizeof(float)) != hipSuccess ||
         hipMalloc(&d_min, N*sizeof(float)) != hipSuccess ||
         hipMalloc(&d_max, N*sizeof(float)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(GROUPS), dim3(WG)>>>(d_add, d_min, d_max);
+    zsl_workgroup_reduce_proof<<<dim3(GROUPS), dim3(WG)>>>(d_add, d_min, d_max);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(add.data(), d_add, N*sizeof(float), hipMemcpyDeviceToHost);
     hipMemcpy(min.data(), d_min, N*sizeof(float), hipMemcpyDeviceToHost);
@@ -2212,7 +2212,7 @@ int main() {{
     hipMemcpy(da, a.data(), a.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(db, b.data(), b.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(dc, c.data(), c.size()*sizeof(float), hipMemcpyHostToDevice);
-    zsl_kernel<<<dim3((N+63)/64), dim3(64)>>>(da, db, dc, dout);
+    zsl_fma3<<<dim3((N+63)/64), dim3(64)>>>(da, db, dc, dout);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(float), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -2387,7 +2387,7 @@ int main() {{
     hipMemcpy(didx, idx.data(), idx.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(dval, val.data(), val.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemset(dout, 0, out.size()*sizeof(float));
-    zsl_kernel<<<dim3((N+255)/256), dim3(256)>>>(didx, dval, dout, N);
+    zsl_scatter_add<<<dim3((N+255)/256), dim3(256)>>>(didx, dval, dout, N);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(float), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -2554,7 +2554,7 @@ int main() {{
     hipMemcpy(da, a.data(), a.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(db, b.data(), b.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemset(dc, 0, c.size()*sizeof(float));
-    zsl_kernel<<<dim3((N+15)/16, (M+15)/16), dim3(16,16)>>>(da, db, dc, M, N, K);
+    zsl_tiled_gemm<<<dim3((N+15)/16, (M+15)/16), dim3(16,16)>>>(da, db, dc, M, N, K);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(c.data(), dc, c.size()*sizeof(float), hipMemcpyDeviceToHost);
     float max_err = 0.0f;

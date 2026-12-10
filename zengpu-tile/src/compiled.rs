@@ -9,7 +9,7 @@ use crate::ir::DType;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSource {
     pub text: String,
-    pub entry: &'static str,
+    pub entry: String,
 }
 
 /// Binding order: inputs, then outputs.
@@ -105,7 +105,7 @@ impl CompiledTile {
                 let src = self.hip()?;
                 (
                     gpu(device.create_shader(ShaderDesc::hip(&src.text)))?,
-                    src.entry,
+                    src.entry.as_str(),
                 )
             }
             BackendPreference::Vulkan => {
@@ -119,14 +119,14 @@ impl CompiledTile {
                 let src = self.msl()?;
                 (
                     gpu(device.create_shader(ShaderDesc::msl(&src.text)))?,
-                    src.entry,
+                    src.entry.as_str(),
                 )
             }
             BackendPreference::Cuda => {
                 let src = self.cuda()?;
                 (
                     gpu(device.create_shader(ShaderDesc::cuda_src(&src.text)))?,
-                    src.entry,
+                    src.entry.as_str(),
                 )
             }
             other => {
