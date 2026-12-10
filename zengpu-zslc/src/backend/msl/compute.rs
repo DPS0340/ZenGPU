@@ -870,6 +870,12 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
                 BuiltinFn::RoundEven => format!("rint({})", a[0]),
                 BuiltinFn::FastExp => format!("fast::exp({})", a[0]),
                 BuiltinFn::BytePerm => format!("zsl_byte_perm({}, {}, {})", a[0], a[1], a[2]),
+                BuiltinFn::LoadU32At => {
+                    return Err(Diagnostic::new(
+                        DiagnosticCode::Unsupported,
+                        "load_u32_at is available on hip and cuda only",
+                    ));
+                }
                 BuiltinFn::F16Lo => format!("zsl_f16_lo({})", a[0]),
                 BuiltinFn::F16Hi => format!("zsl_f16_hi({})", a[0]),
                 BuiltinFn::PackF16x2 => format!("zsl_pack_f16x2({}, {})", a[0], a[1]),

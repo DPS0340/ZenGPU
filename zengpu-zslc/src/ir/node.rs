@@ -266,6 +266,9 @@ pub enum BuiltinFn {
     FunnelShr,
     /// Like `__byte_perm` without sign mode. Byte i is picked by selector nibble i from `b:a`.
     BytePerm,
+    /// `load_u32_at(buf, off)`: little-endian u32 from bytes `off..off + 4` of a `buffer<u8>` or
+    /// `buffer<u32>`, any alignment. Its one arg is a [`IrExpr::BufferLoad`] whose index is `off`.
+    LoadU32At,
     /// Low 16 bits read as f16, widened exactly. Compute only.
     F16Lo,
     /// High 16 bits read as f16, widened exactly.
@@ -391,6 +394,7 @@ impl BuiltinFn {
             BuiltinFn::Dot2F16 => "dot2_f16",
             BuiltinFn::FunnelShr => "funnel_shr",
             BuiltinFn::BytePerm => "byte_perm",
+            BuiltinFn::LoadU32At => "load_u32_at",
             BuiltinFn::F16Lo => "f16_lo",
             BuiltinFn::F16Hi => "f16_hi",
             BuiltinFn::PackF16x2 => "pack_f16x2",

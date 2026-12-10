@@ -2229,6 +2229,8 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             Ok(Val { id, ty: ctx.u32_id })
         }
 
+        BuiltinFn::LoadU32At => Err("ZSL: load_u32_at is available on hip and cuda only".into()),
+
         BuiltinFn::BytePerm => {
             if args.len() != 3 {
                 return Err("ZSL: byte_perm(a, b, sel) takes 3 args".into());

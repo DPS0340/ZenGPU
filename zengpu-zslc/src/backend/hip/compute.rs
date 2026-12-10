@@ -230,6 +230,11 @@ __device__ __forceinline__ float zsl_dot2_f16(unsigned int a, unsigned int b, fl
 __device__ __forceinline__ unsigned int zsl_funnel_shr(unsigned int hi, unsigned int lo, unsigned int s) {
     return __builtin_amdgcn_alignbit(hi, lo, s);
 }
+__device__ __forceinline__ unsigned int zsl_load_u32_at(const unsigned int* w, unsigned int off) {
+    unsigned int lo = w[off >> 2];
+    unsigned int hi = w[(off + 3u) >> 2];
+    return __builtin_amdgcn_alignbyte(hi, lo, off & 3u);
+}
 __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned int b, unsigned int sel) {
 #if __has_builtin(__builtin_amdgcn_perm)
     unsigned int bytes = (sel & 7u) | ((sel & 0x70u) << 4) | ((sel & 0x700u) << 8) | ((sel & 0x7000u) << 12);
@@ -994,6 +999,16 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                         "zsl_funnel_shr({}, {}, {})",
                         args_s[0], args_s[1], args_s[2]
                     )
+                }
+                BuiltinFn::LoadU32At => {
+                    let [IrExpr::BufferLoad { buf, index }] = args.as_slice() else {
+                        return Err(Diagnostic::new(
+                            DiagnosticCode::Internal,
+                            "load_u32_at takes one buffer load",
+                        ));
+                    };
+                    let off = emit_expr(ctx, index)?;
+                    format!("zsl_load_u32_at((const unsigned int*)({buf}), {off})")
                 }
                 BuiltinFn::BytePerm => {
                     format!("zsl_byte_perm({}, {}, {})", args_s[0], args_s[1], args_s[2])

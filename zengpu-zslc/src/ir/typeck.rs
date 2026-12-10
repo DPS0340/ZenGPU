@@ -239,6 +239,7 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
             | BuiltinFn::PkFmaF16
             | BuiltinFn::FunnelShr
             | BuiltinFn::BytePerm
+            | BuiltinFn::LoadU32At
             | BuiltinFn::PackF16x2
             | BuiltinFn::BitcastU32
             | BuiltinFn::Byte => u32_id,

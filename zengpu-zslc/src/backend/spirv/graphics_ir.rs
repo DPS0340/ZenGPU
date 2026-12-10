@@ -1167,6 +1167,7 @@ fn lower_builtin(ctx: &mut Ctx<'_>, func: BuiltinFn, args: &[IrExpr]) -> R<GVal>
         | BuiltinFn::Dot2F16
         | BuiltinFn::FunnelShr
         | BuiltinFn::BytePerm
+        | BuiltinFn::LoadU32At
         | BuiltinFn::F16Lo
         | BuiltinFn::F16Hi
         | BuiltinFn::PackF16x2

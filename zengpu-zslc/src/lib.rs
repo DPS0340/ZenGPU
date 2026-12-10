@@ -1939,6 +1939,66 @@ int main() {{
         hip_proof("private_array", &harness);
     }
 
+    #[test]
+    fn load_u32_at_hip_matches_reference_when_gpu_present() {
+        let module = parse_compute(
+            r#"
+            push P { n: u32 }
+            @workgroup_size(64)
+            kernel unaligned(bytes: device buffer<u8>, words: device buffer<u32>, ob: device mut buffer<u32>, ow: device mut buffer<u32>, p: P, id: global_id) {
+                let i = id.x
+                if i < p.n {
+                    ob[i] = load_u32_at(bytes, i)
+                    ow[i] = load_u32_at(words, i * 3)
+                }
+            }
+        "#,
+        )
+        .expect("parse load_u32_at");
+        assert!(spirv::lower_compute(&module).is_err());
+        assert!(msl::lower_compute(&module).is_err());
+        let cuda_source = cuda::lower_compute(&module).expect("CUDA").source;
+        assert!(cuda_source.contains("zsl_load_u32_at((const unsigned int*)(bytes), i)"));
+        let shader = hip::lower_compute(&module).expect("lower load_u32_at to HIP");
+        let harness = format!(
+            r#"
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+{}
+int main() {{
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {{ std::puts("SKIP_NO_HIP_GPU"); return 0; }}
+    const unsigned N = 4093, BYTES = N + 3, WORDS = (3 * N + 3 + 3) / 4;
+    std::vector<unsigned char> bytes((BYTES + 3) & ~3u);
+    std::vector<unsigned> words(WORDS), ob(N), ow(N);
+    for (unsigned j = 0; j < bytes.size(); ++j) bytes[j] = (unsigned char)(j * 131u + 7u);
+    for (unsigned j = 0; j < WORDS; ++j) words[j] = j * 2654435761u;
+    unsigned char *db; unsigned *dw, *dob, *dow;
+    hipMalloc(&db, bytes.size()); hipMalloc(&dw, WORDS * 4); hipMalloc(&dob, N * 4); hipMalloc(&dow, N * 4);
+    hipMemcpy(db, bytes.data(), bytes.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dw, words.data(), WORDS * 4, hipMemcpyHostToDevice);
+    zsl_unaligned<<<dim3((N + 63) / 64), dim3(64)>>>(db, dw, dob, dow, N);
+    if (hipDeviceSynchronize() != hipSuccess) return 3;
+    hipMemcpy(ob.data(), dob, N * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(ow.data(), dow, N * 4, hipMemcpyDeviceToHost);
+    unsigned bad = 0;
+    for (unsigned i = 0; i < N; ++i) {{
+        unsigned rb, rw;
+        std::memcpy(&rb, bytes.data() + i, 4);
+        std::memcpy(&rw, (const unsigned char*)words.data() + 3 * i, 4);
+        bad += ob[i] != rb || ow[i] != rw;
+    }}
+    std::printf("LOAD_U32_AT mismatches=%u\n", bad);
+    return bad == 0 ? 0 : 4;
+}}
+"#,
+            shader.source
+        );
+        hip_proof("load_u32_at", &harness);
+    }
+
     const PACKED: &str = r#"
         @workgroup_size(64)
         kernel packed(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, f: device buffer<f32>, o1: device mut buffer<u32>, o2: device mut buffer<u32>, o3: device mut buffer<u32>, o4: device mut buffer<u32>, o5: device mut buffer<u32>, o6: device mut buffer<u32>, o7: device mut buffer<u32>, o8: device mut buffer<u32>, of: device mut buffer<f32>, id: global_id) {
