@@ -225,6 +225,10 @@ __device__ __forceinline__ unsigned int zsl_funnel_shr(unsigned int hi, unsigned
     return __builtin_amdgcn_alignbit(hi, lo, s);
 }
 __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned int b, unsigned int sel) {
+#if __has_builtin(__builtin_amdgcn_perm)
+    unsigned int bytes = (sel & 7u) | ((sel & 0x70u) << 4) | ((sel & 0x700u) << 8) | ((sel & 0x7000u) << 12);
+    return __builtin_amdgcn_perm(b, a, bytes);
+#else
     unsigned int r = 0;
     for (unsigned int i = 0; i < 4; ++i) {
         unsigned int k = (sel >> (4 * i)) & 7u;
@@ -232,6 +236,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         r |= ((w >> (8 * (k & 3u))) & 0xffu) << (8 * i);
     }
     return r;
+#endif
 }
 "#);
 

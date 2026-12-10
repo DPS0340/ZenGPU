@@ -202,13 +202,7 @@ __device__ __forceinline__ unsigned int zsl_funnel_shr(unsigned int hi, unsigned
     return __funnelshift_r(lo, hi, s);
 }
 __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned int b, unsigned int sel) {
-    unsigned int r = 0;
-    for (unsigned int i = 0; i < 4; ++i) {
-        unsigned int k = (sel >> (4 * i)) & 7u;
-        unsigned int w = k < 4u ? a : b;
-        r |= ((w >> (8 * (k & 3u))) & 0xffu) << (8 * i);
-    }
-    return r;
+    return __byte_perm(a, b, sel & 0x7777u);
 }
 
 // device functions, not statement expressions: NVRTC rejects GNU statement expressions.

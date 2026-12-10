@@ -1743,6 +1743,104 @@ int main() {{
         spirv::lower_compute(&module).expect("SPIR-V");
     }
 
+    /// Builds `harness` with hipcc and runs it. `None` when hipcc is absent; panics on failure.
+    fn hip_proof(tag: &str, harness: &str) -> Option<String> {
+        let rocm = var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
+        let hipcc = Path::new(&rocm).join("bin/hipcc");
+        if !hipcc.exists() {
+            eprintln!("skipping HIP {tag} proof: {} not found", hipcc.display());
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let src_path = temp_dir().join(format!("zsl_{tag}_{}_{n}.hip", id()));
+        let exe_path = temp_dir().join(format!("zsl_{tag}_{}_{n}", id()));
+        write(&src_path, harness).expect("write HIP proof source");
+        let compile = Command::new(&hipcc)
+            .arg("-O2")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("run hipcc");
+        let _ = remove_file(&src_path);
+        assert!(
+            compile.status.success(),
+            "HIP {tag} compilation failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new(&exe_path).output().expect("run HIP proof");
+        let _ = remove_file(&exe_path);
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(
+            run.status.success(),
+            "HIP {tag} failed: {stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        eprintln!("HIP {tag}: {}", stdout.trim());
+        Some(stdout)
+    }
+
+    #[test]
+    fn byte_perm_hip_matches_reference_when_gpu_present() {
+        let module = parse_compute(
+            r#"
+            @workgroup_size(64)
+            kernel perm(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, o: device mut buffer<u32>, id: global_id) {
+                o[id.x] = byte_perm(x[id.x], y[id.x], z[id.x])
+            }
+        "#,
+        )
+        .expect("parse byte_perm");
+        let shader = hip::lower_compute(&module).expect("lower byte_perm to HIP");
+        assert!(shader.source.contains("__builtin_amdgcn_perm"));
+        let harness = format!(
+            r#"
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <vector>
+{}
+static unsigned ref_perm(unsigned a, unsigned b, unsigned sel) {{
+    unsigned r = 0;
+    for (unsigned i = 0; i < 4; ++i) {{
+        unsigned k = (sel >> (4 * i)) & 7u;
+        unsigned w = k < 4u ? a : b;
+        r |= ((w >> (8 * (k & 3u))) & 0xffu) << (8 * i);
+    }}
+    return r;
+}}
+int main() {{
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {{ std::puts("SKIP_NO_HIP_GPU"); return 0; }}
+    const unsigned N = 1u << 17;
+    std::vector<unsigned> x(N), y(N), z(N), o(N, 0);
+    unsigned s = 0x9e3779b9u;
+    auto next = [&]() {{ s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }};
+    for (unsigned i = 0; i < N; ++i) {{
+        x[i] = next();
+        y[i] = next();
+        unsigned nib = i & 0xffffu;
+        z[i] = i < 0x10000u ? nib | (next() & 0xffff0000u) : next();
+    }}
+    unsigned *dx, *dy, *dz, *dout;
+    hipMalloc(&dx, N * 4); hipMalloc(&dy, N * 4); hipMalloc(&dz, N * 4); hipMalloc(&dout, N * 4);
+    hipMemcpy(dx, x.data(), N * 4, hipMemcpyHostToDevice);
+    hipMemcpy(dy, y.data(), N * 4, hipMemcpyHostToDevice);
+    hipMemcpy(dz, z.data(), N * 4, hipMemcpyHostToDevice);
+    zsl_perm<<<dim3(N / 64), dim3(64)>>>(dx, dy, dz, dout);
+    if (hipDeviceSynchronize() != hipSuccess) return 3;
+    hipMemcpy(o.data(), dout, N * 4, hipMemcpyDeviceToHost);
+    unsigned bad = 0;
+    for (unsigned i = 0; i < N; ++i) bad += o[i] != ref_perm(x[i], y[i], z[i]);
+    std::printf("BYTE_PERM mismatches=%u\n", bad);
+    return bad == 0 ? 0 : 4;
+}}
+"#,
+            shader.source
+        );
+        hip_proof("byte_perm", &harness);
+    }
+
     const PACKED: &str = r#"
         @workgroup_size(64)
         kernel packed(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, f: device buffer<f32>, o1: device mut buffer<u32>, o2: device mut buffer<u32>, o3: device mut buffer<u32>, o4: device mut buffer<u32>, o5: device mut buffer<u32>, o6: device mut buffer<u32>, o7: device mut buffer<u32>, o8: device mut buffer<u32>, of: device mut buffer<f32>, id: global_id) {
@@ -1776,6 +1874,7 @@ int main() {{
         assert!(hip_source.contains("zsl_byte_perm("));
         assert!(cuda_source.contains("__hfma2("));
         assert!(cuda_source.contains("__funnelshift_r("));
+        assert!(cuda_source.contains("__byte_perm(a, b, sel & 0x7777u)"));
         assert!(msl_source.contains("as_type<ushort2>"));
         assert!(msl_source.contains("zsl_byte_perm("));
         spirv::lower_compute(&module).expect("lower packed ops to SPIR-V");
